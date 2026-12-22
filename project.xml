@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project>
+  <name>logkit</name>
+  <version>0.1.0-SNAPSHOT</version>
+  <author>Francesco Tinti e Active Mind Srl</author>
+  <license>MIT</license>
+
+  <compilers>
+    <compiler>
+      <name>blaise</name>
+      <minimumVersion>0.16.2</minimumVersion>
+    </compiler>
+  </compilers>
+
+  <build>
+    <packaging>library</packaging>
+  </build>
+
+  <test>
+    <framework>blaise</framework>
+    <testSource>testrunner.pas</testSource>
+  </test>
+</project>
