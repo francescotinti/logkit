@@ -129,6 +129,10 @@ type
     { the pattern ended in .gz: the files put aside are compressed, by FCompressor }
     FCompress: Boolean;
     FCompressor: TLogCompressor;
+    { the last number given to a file put aside, and for which names (what comes before and
+      after the number) }
+    FNumberedFor: string;
+    FLastNumber: Int;
     procedure QueueCompression(const Folder: string);
     function ZoneOffset: TTimeZoneOffset;
     function PeriodOf(Moment: TInstant): string;
@@ -389,6 +393,8 @@ begin
   FNameShape := '';
   FCompress := False;
   FCompressor := nil;
+  FNumberedFor := '';
+  FLastNumber := 0;
 end;
 
 function AllDigits(const Text: string): Boolean;
@@ -809,6 +815,12 @@ begin
   if Highest < 1 then
     Highest := 1;
   Result := Base + '.' + IntToStr(Highest + 1);
+  { never the name of a file that exists, whatever the listing said }
+  while (GetFileKind(Result) <> fkNone) or (Zipped and (GetFileKind(Result + '.gz') <> fkNone)) do
+  begin
+    Highest := Highest + 1;
+    Result := Base + '.' + IntToStr(Highest + 1);
+  end;
 end;
 
 { Every file of Folder with a name of the pattern and not yet compressed goes to the
@@ -905,7 +917,18 @@ begin
         if Other > Highest then
           Highest := Other;
       end;
+      { A listing made while the compressor renames and deletes in the same folder has been
+        seen to miss a file that was there: the number is never lower than the last one given
+        for these names, and never the one of a file that exists. }
+      if (FNumberedFor = Before + #0 + After) and (FLastNumber > Highest) then
+        Highest := FLastNumber;
       Target := Expand(FMoment, Highest + 1);
+      while (GetFileKind(Target) <> fkNone) or (FCompress and (GetFileKind(Target + '.gz') <> fkNone)) do
+      begin
+        Highest := Highest + 1;
+        Target := Expand(FMoment, Highest + 1);
+      end;
+      Seen := True;
     end
     else
       Target := NumberedAtTheEnd(Expand(FMoment, 0), FCompress);
@@ -913,6 +936,12 @@ begin
     if GetFileKind(Folder) = fkNone then
       ForceDirectories(Folder);
     MovePath(FFileName, Target, False);
+    if FHasIndex then
+    begin
+      { only once the file has gone there }
+      FNumberedFor := Before + #0 + After;
+      FLastNumber := Highest + 1;
+    end;
     Prune(Folder, FNameShape, not FHasIndex);
     if FCompress then
       QueueCompression(Folder);
