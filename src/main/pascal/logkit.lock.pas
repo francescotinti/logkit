@@ -17,6 +17,25 @@ type
     destructor Destroy; override;
     procedure Lock;
     procedure Unlock;
+    { For TLogCondition. }
+    function Handle: Pointer;
+  end;
+
+  { Something to wait for, together with a lock: Wait is called with the lock held, gives it
+    back while the thread sleeps and takes it again before returning. Who wakes it calls
+    Signal (one of those waiting) or Broadcast (all), and the one woken looks again at what it
+    was waiting for: a wake-up can come for nothing. It is the thread that waits, not a fiber. }
+  TLogCondition = class
+  private
+    { the space of a pthread_cond_t: 48 bytes on Linux x86_64, here 64 }
+    FCondition: array[0..7] of Int64;
+    FLock: TLogLock;
+  public
+    constructor Create(ALock: TLogLock);
+    destructor Destroy; override;
+    procedure Wait;
+    procedure Signal;
+    procedure Broadcast;
   end;
 
 implementation
@@ -25,6 +44,11 @@ function pthread_mutex_init(Mutex, Attributes: Pointer): Int32; external name 'p
 function pthread_mutex_destroy(Mutex: Pointer): Int32; external name 'pthread_mutex_destroy';
 function pthread_mutex_lock(Mutex: Pointer): Int32; external name 'pthread_mutex_lock';
 function pthread_mutex_unlock(Mutex: Pointer): Int32; external name 'pthread_mutex_unlock';
+function pthread_cond_init(Condition, Attributes: Pointer): Int32; external name 'pthread_cond_init';
+function pthread_cond_destroy(Condition: Pointer): Int32; external name 'pthread_cond_destroy';
+function pthread_cond_wait(Condition, Mutex: Pointer): Int32; external name 'pthread_cond_wait';
+function pthread_cond_signal(Condition: Pointer): Int32; external name 'pthread_cond_signal';
+function pthread_cond_broadcast(Condition: Pointer): Int32; external name 'pthread_cond_broadcast';
 
 constructor TLogLock.Create;
 begin
@@ -46,6 +70,39 @@ end;
 procedure TLogLock.Unlock;
 begin
   pthread_mutex_unlock(@FMutex[0]);
+end;
+
+function TLogLock.Handle: Pointer;
+begin
+  Result := @FMutex[0];
+end;
+
+constructor TLogCondition.Create(ALock: TLogLock);
+begin
+  inherited Create();
+  FLock := ALock;
+  pthread_cond_init(@FCondition[0], nil);
+end;
+
+destructor TLogCondition.Destroy;
+begin
+  pthread_cond_destroy(@FCondition[0]);
+  inherited Destroy();
+end;
+
+procedure TLogCondition.Wait;
+begin
+  pthread_cond_wait(@FCondition[0], FLock.Handle());
+end;
+
+procedure TLogCondition.Signal;
+begin
+  pthread_cond_signal(@FCondition[0]);
+end;
+
+procedure TLogCondition.Broadcast;
+begin
+  pthread_cond_broadcast(@FCondition[0]);
 end;
 
 end.

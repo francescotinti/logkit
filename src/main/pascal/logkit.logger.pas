@@ -94,6 +94,8 @@ type
     { As at the start: no appenders (those there are closed), no levels of their own, all
       additive, the root at llInfo. The loggers stay, so whoever holds one still has it. }
     procedure Reset;
+    { Every appender some logger has, each once: a copy of the list. }
+    function Appenders: TList<TLogAppender>;
     { Reopen and Close of every appender, each once. }
     procedure ReopenAll;
     procedure CloseAll;
@@ -494,6 +496,16 @@ begin
       if not Present then
         Result.Add(Current.FAppenders[Position]);
     end;
+  end;
+end;
+
+function TLogRepository.Appenders: TList<TLogAppender>;
+begin
+  FLock.Lock();
+  try
+    Result := EveryAppender();
+  finally
+    FLock.Unlock();
   end;
 end;
 

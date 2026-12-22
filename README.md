@@ -73,6 +73,7 @@ reopens the files after another program has rotated them (`logrotate`), `CloseAl
 | `TFileAppender` | a file, added to at the end, created if missing; each event is one write, nothing waits in memory. A file that cannot be opened is an `ELogFile` at creation |
 | `TRollingFileAppender` | a file that is put aside when it passes `MaxBytes`, when the day changes (`Daily`), or both; `MaxFiles` says how many of those put aside are kept |
 | `TMemoryAppender` | the last `MaxLines` lines in memory: for tests, or a page that shows the latest |
+| `TAsyncAppender` (unit `logkit.async`) | a queue and a thread of its own in front of other appenders: the program does not wait for the disk (below) |
 
 Every appender has a `Threshold`: events under it are not written by that appender (errors only
 in one file, everything in another). `Written` and `Failures` count: a line that cannot be
@@ -109,6 +110,37 @@ are called, as in log4j2:
 The idea of an archive folder is the one of `EnhancedDailyRollingFileAppender` in
 [openutils-log4j](https://github.com/openmindlab/openutils-log4j) (Apache-2.0); nothing of its
 code is here.
+
+## Not waiting for the disk
+
+    Files := TRollingFileAppender.Create('file', '/var/log/shop/shop.log', Layout);
+    Behind := TAsyncAppender.Create('async', 1024);
+    Behind.AddTarget(Files);
+    RootLogger().AddAppender(Behind);
+    …
+    LogRepository().CloseAll();     // before the program ends
+
+`Append` puts the event in a queue and returns; a thread of the appender takes the events from
+the queue, in order, and gives them to the appenders behind, which compose the text and write
+it. It is log4j's `AsyncAppender`.
+
+- The queue has a limit (`Capacity`, 1024 if not said). When it is full, with `Blocking` (the
+  default) the thread that logs waits for room: no line is lost, and a disk that stays slow
+  slows the program as it would without the queue. With `Blocking := False` the event is thrown
+  away and counted (`Discarded`; `LogAsyncDiscarded(Repository)` sums the queues of a
+  repository, for a program that wants to say so).
+- `Close` (and so `CloseAll`, and a new configuration) writes what waits, stops the thread and
+  closes the appenders behind. **What is in the queue when the program is killed, or ends
+  without closing, is lost**: a program that uses the queue calls `CloseAll` before it ends.
+  What is logged after `Close` goes straight to the appenders behind.
+- The context of an event is copied when it enters the queue.
+- `Flush` returns when everything that was in the queue has been written. `Waits` and
+  `Highest` say how many times a thread waited for room and the most the queue held.
+
+What it buys depends on the disk. On a fast one, nothing that can be measured: with Pascal
+Server Pages answering 80 000 requests a second and logging each as JSON into a rolling file,
+the queue made no difference (the write is already a small part of a request). It is for a
+slow or irregular disk, where a write can take milliseconds; that case was not measured.
 
 ## The pattern
 
@@ -187,6 +219,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `File` | `fileName` |
 | `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`) |
 | `Memory` | `maxLines` |
+| `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
 `rootLogger = info, console, main` is the short form. `${name}` is a property of the file,
@@ -207,7 +240,7 @@ what was in force stays. A wrong file is reported once by `ReloadIfChanged`, not
 
 Not from log4j2: compression, intervals other than 1, `%d` letters other than those above,
 `fileIndex`, `Delete` actions (there is `strategy.max`), filters other than the
-threshold, asynchronous appenders, `monitorInterval` (the program calls `ReloadIfChanged` when
+threshold, asynchronous loggers (there is the `Async` appender), `monitorInterval` (the program calls `ReloadIfChanged` when
 it wants).
 
 ## Threads
@@ -227,12 +260,13 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (32 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (38 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.
 
-Tested with eight threads logging at once into a rolling file (every line arrives whole, once).
+Tested with eight threads logging at once into a rolling file (every line arrives whole, once),
+and through the queue of an `Async` appender (also in order, thread by thread).
 Tested with other files in the folder of the files put aside: none is deleted.
 Not tested: a pattern on another disk than the file (the move becomes a copy), two programs writing the same rolling file (each would put it aside on its own: give
 each program its file), a disk that fills up, a day that changes while the program runs for real

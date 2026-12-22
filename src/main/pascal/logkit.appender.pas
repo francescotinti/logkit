@@ -1,8 +1,8 @@
 { Appenders: where the text of an event goes.
 
-  An appender is not protected by itself: the repository of loggers (logkit.logger) calls every
-  appender while holding its own lock, so lines from several threads never mix. Whoever calls
-  Append directly, from several threads, takes care of that. }
+  Each appender has a lock of its own: the text of an event is composed by the thread that
+  logs, outside it, and only the write happens inside, so lines from several threads never
+  mix and threads that log to different appenders do not wait for each other. }
 unit logkit.appender;
 
 interface
@@ -22,8 +22,8 @@ type
   private
     FName: string;
     FLayout: TLogLayout;
-    FWritten, FFailures: Int64;
   protected
+    FWritten, FFailures: Int64;
     { Each appender has its lock: the text of an event is composed outside it, by the thread
       that logs; only writing it (and rolling, reopening, closing) happens inside. What the
       methods below do is always done with the lock held. }
@@ -39,7 +39,7 @@ type
     { Events under this level are not written by this appender (llTrace: all of them). }
     Threshold: TLogLevel;
     constructor Create(const AName: string; ALayout: TLogLayout);
-    procedure Append(Event: TLogEvent);
+    procedure Append(Event: TLogEvent); virtual;
     { For an appender on a file that another program rotates (logrotate): closes and opens
       again. Nothing to do for the others. }
     procedure Reopen;

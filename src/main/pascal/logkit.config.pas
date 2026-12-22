@@ -27,7 +27,9 @@
    (fileName; policies.size.size with KB, MB or GB; policies.time.interval = 1 for one file a
    day; strategy.max for how many are kept; filePattern = archive/shop.%d{yyyy-MM-dd}.%i.log
    for where the files put aside go and what they are called: with it the period of
-   policies.time is the one of its %d, a month, a day, an hour), Memory (maxLines). Layout types: PatternLayout (the
+   policies.time is the one of its %d, a month, a day, an hour), Memory (maxLines), Async
+   (appenderRef.X.ref = the appenders it stands in front of; bufferSize, 1024 if not said;
+   blocking = false to throw events away instead of waiting when the queue is full). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -44,7 +46,7 @@ interface
 
 uses
   SysUtils, StrUtils, Generics.Collections, IO.Files, logkit.event, logkit.layout, logkit.json, logkit.appender,
-  logkit.logger;
+  logkit.async, logkit.logger;
 
 type
   ELogConfig = class(Exception)
@@ -484,6 +486,59 @@ begin
       Exit(All[Index]);
 end;
 
+(* appender.ID.type = Async: a queue in front of the appenders its appenderRef name. *)
+function BuildAsync(Entries: TEntries; const Id: string; All, Opened: TList<TLogAppender>): TLogAppender;
+var
+  Prefix, Name, Key, Text: string;
+  References: TList<String>;
+  Async: TAsyncAppender;
+  Found: TLogAppender;
+  Index, Size: Int;
+begin
+  Prefix := 'appender.' + Id + '.';
+  Entries.Take(Prefix + 'type');
+  Name := Id;
+  if Entries.Find(Prefix + 'name') >= 0 then
+    Name := Entries.Take(Prefix + 'name');
+  if Trim(Name) = '' then
+    raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'name'), 'an appender with an empty name');
+  Size := LogAsyncDefaultCapacity;
+  if Entries.Find(Prefix + 'bufferSize') >= 0 then
+    Size := NeedNumber(Entries, Prefix + 'bufferSize', 1);
+  Async := TAsyncAppender.Create(Name, Size);
+  Result := Async;
+  Opened.Add(Result);
+  if Entries.Find(Prefix + 'blocking') >= 0 then
+  begin
+    Text := LowerCase(Entries.Take(Prefix + 'blocking'));
+    if (Text <> 'true') and (Text <> 'false') then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'blocking'), 'blocking is true or false');
+    Async.Blocking := Text = 'true';
+  end;
+  References := Entries.Children(Prefix + 'appenderRef.');
+  if References.Count = 0 then
+    raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'),
+      'the Async appender ' + Id + ' has nothing behind it (' + Prefix + 'appenderRef.a.ref = name of an appender)');
+  for Index := 0 to References.Count - 1 do
+  begin
+    Key := Prefix + 'appenderRef.' + References[Index] + '.ref';
+    if Entries.Find(Key) < 0 then
+      raise ELogConfig.CreateAt(Entries.LineOfPrefix(Prefix + 'appenderRef.' + References[Index]),
+        'an appenderRef is written ' + Key + ' = name of the appender');
+    Text := Trim(Entries.Take(Key));
+    Found := FindAppender(All, Text);
+    if Found = nil then
+      raise ELogConfig.CreateAt(Entries.LineOf(Key),
+        'behind an Async appender goes an appender that writes (Console, File, RollingFile, Memory): there is none called ' + Text);
+    if Found is TAsyncAppender then
+      raise ELogConfig.CreateAt(Entries.LineOf(Key), 'an Async appender cannot stand in front of another: ' + Text);
+    Async.AddTarget(Found);
+  end;
+  Entries.Take(Prefix + 'filter.threshold.type');
+  if Entries.Find(Prefix + 'filter.threshold.level') >= 0 then
+    Result.Threshold := NeedLevel(Entries, Prefix + 'filter.threshold.level');
+end;
+
 { Prefix is "rootLogger" or "logger.ID". }
 function PlanLogger(Entries: TEntries; const Prefix, Name: string; All: TList<TLogAppender>): TLoggerPlan;
 var
@@ -559,8 +614,9 @@ var
   Plan: TLoggerPlan;
   Built: TLogAppender;
   Logger: TLogger;
-  Index, Position: Int;
+  Index, Position, Round: Int;
   Key: string;
+  IsAsync: Boolean;
 begin
   All := TList<TLogAppender>.Create();
   Opened := TList<TLogAppender>.Create();
@@ -575,13 +631,22 @@ begin
     Entries.Take('appenders');
     Entries.Take('loggers');
     Ids := Entries.Children('appender.');
-    for Index := 0 to Ids.Count - 1 do
-    begin
-      Built := BuildAppender(Entries, Ids[Index], Opened);
-      if FindAppender(All, Built.Name) <> nil then
-        raise ELogConfig.CreateAt(Entries.LineOf('appender.' + Ids[Index] + '.type'), 'two appenders are called ' + Built.Name);
-      All.Add(Built);
-    end;
+    { first those that write, then those that stand in front of them }
+    for Round := 1 to 2 do
+      for Index := 0 to Ids.Count - 1 do
+      begin
+        Key := 'appender.' + Ids[Index] + '.type';
+        IsAsync := (Entries.Find(Key) >= 0) and (Trim(Entries.Values[Entries.Find(Key)]) = 'Async');
+        if IsAsync <> (Round = 2) then
+          Continue;
+        if IsAsync then
+          Built := BuildAsync(Entries, Ids[Index], All, Opened)
+        else
+          Built := BuildAppender(Entries, Ids[Index], Opened);
+        if FindAppender(All, Built.Name) <> nil then
+          raise ELogConfig.CreateAt(Entries.LineOf(Key), 'two appenders are called ' + Built.Name);
+        All.Add(Built);
+      end;
     Plans.Add(PlanLogger(Entries, 'rootLogger', LogRootName, All));
     Ids := Entries.Children('logger.');
     for Index := 0 to Ids.Count - 1 do
