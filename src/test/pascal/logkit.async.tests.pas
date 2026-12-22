@@ -437,7 +437,7 @@ begin
   Repository.CloseAll();
   AssertEquals('1 the Async appender q has nothing behind it (appender.q.appenderRef.a.ref = name of an appender)',
     Problem('appender.q.type = Async'));
-  AssertEquals('2 behind an Async appender goes an appender that writes (Console, File, RollingFile, Memory): there is none called nobody',
+  AssertEquals('2 behind an Async appender goes an appender that writes (Console, File, RollingFile, Memory, SMTP): there is none called nobody',
     Problem('appender.q.type = Async' + #10 + 'appender.q.appenderRef.a.ref = nobody'));
   AssertEquals('5 an Async appender cannot stand in front of another: first',
     Problem('appender.c.type = Console' + #10 + 'appender.first.type = Async' + #10 + 'appender.first.appenderRef.a.ref = c' + #10

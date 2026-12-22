@@ -73,6 +73,7 @@ reopens the files after another program has rotated them (`logrotate`), `CloseAl
 | `TFileAppender` | a file, added to at the end, created if missing; each event is one write, nothing waits in memory. A file that cannot be opened is an `ELogFile` at creation |
 | `TRollingFileAppender` | a file that is put aside when it passes `MaxBytes`, when the day changes (`Daily`), or both; `MaxFiles` says how many of those put aside are kept |
 | `TMemoryAppender` | the last `MaxLines` lines in memory: for tests, or a page that shows the latest |
+| `TMailAppender` (unit `logkit.mail`) | a mail for an error, with the lines before it; repeated errors counted in one summary (below) |
 | `TAsyncAppender` (unit `logkit.async`) | a queue and a thread of its own in front of other appenders: the program does not wait for the disk (below) |
 
 Every appender has a `Threshold`: events under it are not written by that appender (errors only
@@ -141,6 +142,45 @@ What it buys depends on the disk. On a fast one, nothing that can be measured: w
 Server Pages answering 80 000 requests a second and logging each as JSON into a rolling file,
 the queue made no difference (the write is already a small part of a request). It is for a
 slow or irregular disk, where a write can take milliseconds; that case was not measured.
+
+## A mail for an error
+
+The library does not speak SMTP: the program gives a `TLogMailSender` (one method, `Send`), which
+sends a message the way the program sends its mail. The appender decides when, and what it says.
+
+    Mail := TMailAppender.Create('mail', TPatternLayout.Create('%d %-5p %c - %m%n'), Sender);
+    Mail.Recipients := 'who-is-on-call@example.com';
+    Mail.UseSubject('[shop] %p %c: %m');
+    Mail.SummarySeconds := 300;
+    Behind := TAsyncAppender.Create('mail-queue');
+    Behind.AddTarget(Mail);
+    RootLogger().AddAppender(Behind);
+
+- An event at `TriggerLevel` or above (`llError` if not said) sends a mail.
+- **The subject comes from a pattern**, so in a mailbox two different errors are two different
+  lines and the same error is one conversation. One line, at most 150 bytes.
+- **The lines before.** Events under the trigger level are not sent: the last `BufferSize` (20)
+  are kept and go in the mail of the next error, before its line.
+- **Repeated errors.** With `SummarySeconds`, an error like one already sent in the last so many
+  seconds is counted instead of sent; when the time is over one mail says how many more there
+  were (`[41 more] …`) with the last of them. "Like" is the same logger, level and exception
+  class, and the same message with its numbers masked (`MaskDigits`): "order 41 failed" and
+  "order 42 failed" are one error.
+- **A ceiling.** `MaxPerHour` (30; 0 for none) whatever happens; the mails not sent are counted
+  (`HeldBack`) and the next one says how many they were.
+- `Written` counts the mails sent, `Failures` those the sender could not send. A sender that
+  fails or raises does not stop the program that logs.
+
+The appender has no thread of its own. The time of a summary is looked at when another event
+arrives, when the program calls `LogMailTick(Repository, InstantNow())` (once a second is
+enough) and at `Close`. The event that causes a mail waits for the sender: put the appender
+behind a `TAsyncAppender`, as above. A sender must not log to a logger that leads back to the
+same appender.
+
+The subject from a pattern, the lines before the error and the summary of repeated errors are
+ideas of [openutils-log4j](https://github.com/openmindlab/openutils-log4j)
+(`DynamicSubjectSMTPAppender`, `AlternateSMTPAppender`, `ExtendedSmtpAppender`; Apache-2.0);
+nothing of its code is here.
 
 ## The pattern
 
@@ -219,6 +259,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `File` | `fileName` |
 | `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`) |
 | `Memory` | `maxLines` |
+| `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
@@ -260,7 +301,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (38 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (44 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.
@@ -268,6 +309,7 @@ second) runs as fast as with its previous hand-written log.
 Tested with eight threads logging at once into a rolling file (every line arrives whole, once),
 and through the queue of an `Async` appender (also in order, thread by thread).
 Tested with other files in the folder of the files put aside: none is deleted.
+The mail appender is tested with a sender that records; a real relay is the program's side.
 Not tested: a pattern on another disk than the file (the move becomes a copy), two programs writing the same rolling file (each would put it aside on its own: give
 each program its file), a disk that fills up, a day that changes while the program runs for real
 (the tests give the events their moment).

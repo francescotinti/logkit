@@ -5,7 +5,8 @@ uses
   blaise.testing.runner.text,
   logkit.tests,
   logkit.config.tests,
-  logkit.async.tests;
+  logkit.async.tests,
+  logkit.mail.tests;
 
 begin
   Halt(RunAll());

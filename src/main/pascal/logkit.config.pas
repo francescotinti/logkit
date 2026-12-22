@@ -29,7 +29,11 @@
    for where the files put aside go and what they are called: with it the period of
    policies.time is the one of its %d, a month, a day, an hour), Memory (maxLines), Async
    (appenderRef.X.ref = the appenders it stands in front of; bufferSize, 1024 if not said;
-   blocking = false to throw events away instead of waiting when the queue is full). Layout types: PatternLayout (the
+   blocking = false to throw events away instead of waiting when the queue is full), SMTP (a
+   mail for an error, sent the way the program says with LogMailUse: to; subject, a pattern;
+   triggerLevel, error if not said; bufferSize, how many lines before the error go with it;
+   burstSummarizingSeconds, to count the errors that repeat instead of sending each;
+   maxPerHour). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -46,7 +50,7 @@ interface
 
 uses
   SysUtils, StrUtils, Generics.Collections, IO.Files, logkit.event, logkit.layout, logkit.json, logkit.appender,
-  logkit.async, logkit.logger;
+  logkit.async, logkit.mail, logkit.logger;
 
 type
   ELogConfig = class(Exception)
@@ -378,6 +382,7 @@ var
   Layout: TLogLayout;
   Rolling: TRollingFileAppender;
   Memory: TMemoryAppender;
+  Mail: TMailAppender;
   Bytes: Int64;
 begin
   Prefix := 'appender.' + Id + '.';
@@ -451,6 +456,32 @@ begin
         raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'),
           'a RollingFile wants policies.size.size, policies.time.interval or both');
     end;
+  end
+  else if Kind = 'SMTP' then
+  begin
+    if LogMailSender() = nil then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'),
+        'this program does not say how mail is sent: no SMTP appender');
+    Mail := TMailAppender.Create(Name, Layout, LogMailSender());
+    Result := Mail;
+    Mail.Recipients := Trim(Entries.Take(Prefix + 'to'));
+    if Mail.Recipients = '' then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the SMTP appender ' + Id + ' has no "to"');
+    if Entries.Find(Prefix + 'subject') >= 0 then
+      try
+        Mail.UseSubject(Entries.Take(Prefix + 'subject'));
+      except
+        on E: ELogPattern do
+          raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'subject'), 'subject ' + E.Message);
+      end;
+    if Entries.Find(Prefix + 'bufferSize') >= 0 then
+      Mail.BufferSize := NeedNumber(Entries, Prefix + 'bufferSize', 0);
+    if Entries.Find(Prefix + 'triggerLevel') >= 0 then
+      Mail.TriggerLevel := NeedLevel(Entries, Prefix + 'triggerLevel');
+    if Entries.Find(Prefix + 'burstSummarizingSeconds') >= 0 then
+      Mail.SummarySeconds := NeedNumber(Entries, Prefix + 'burstSummarizingSeconds', 0);
+    if Entries.Find(Prefix + 'maxPerHour') >= 0 then
+      Mail.MaxPerHour := NeedNumber(Entries, Prefix + 'maxPerHour', 0);
   end
   else if Kind = 'Memory' then
   begin
@@ -529,7 +560,7 @@ begin
     Found := FindAppender(All, Text);
     if Found = nil then
       raise ELogConfig.CreateAt(Entries.LineOf(Key),
-        'behind an Async appender goes an appender that writes (Console, File, RollingFile, Memory): there is none called ' + Text);
+        'behind an Async appender goes an appender that writes (Console, File, RollingFile, Memory, SMTP): there is none called ' + Text);
     if Found is TAsyncAppender then
       raise ELogConfig.CreateAt(Entries.LineOf(Key), 'an Async appender cannot stand in front of another: ' + Text);
     Async.AddTarget(Found);
