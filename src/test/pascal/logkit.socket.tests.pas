@@ -280,9 +280,7 @@ begin
   AssertEquals('3 not a number from 1: zero', Problem(Start + 'appender.far.host = logs' + #10 + 'appender.far.port = zero' + #10));
   AssertEquals('3 a port is a number from 1 to 65535',
     Problem(Start + 'appender.far.host = logs' + #10 + 'appender.far.port = 70000' + #10));
-  AssertEquals('4 the protocol is TCP or UDP: TLS is not there yet',
-    Problem(Start + 'appender.far.host = logs' + #10 + 'appender.far.port = 6514' + #10 + 'appender.far.protocol = SSL' + #10));
-  AssertEquals('4 the protocol is TCP or UDP',
+  AssertEquals('4 the protocol is TCP, UDP or SSL',
     Problem(Start + 'appender.far.host = logs' + #10 + 'appender.far.port = 514' + #10 + 'appender.far.protocol = pigeon' + #10));
 end;
 

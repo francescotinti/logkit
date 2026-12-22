@@ -31,7 +31,8 @@ unit logkit.socket;
 interface
 
 uses
-  SysUtils, StrUtils, DateUtils, Net.Sockets, logkit.event, logkit.layout, logkit.appender;
+  SysUtils, StrUtils, DateUtils, Net.Sockets, Net.Tls.Provider, Net.Tls.Blaise, async.fibers,
+  logkit.event, logkit.layout, logkit.appender;
 
 const
   { the longest text that fits one UDP datagram over IPv4 }
@@ -51,8 +52,17 @@ type
     FConnections, FAttempts: Int64;
     { which of the addresses of the name is tried first }
     FStartAt: Int;
+    FTlsContext: TTlsContext;
+    FTlsConn: TTlsConn;
+    FLastError: string;
+    function StartTls(Handle: Int): Boolean;
   public
     ConnectTimeoutMs, WriteTimeoutMs, ReadTimeoutMs, ReconnectDelayMs: Int;
+    { TLS over the TCP connection. The certificate of the other side is always verified:
+      against the certificates of the system and those of TlsCaFile (a PEM file, for a
+      collector with a certificate of your own), for the name TlsName (Host if not said). }
+    Tls: Boolean;
+    TlsCaFile, TlsName: string;
     constructor Create(const AHost: string; APort: Int; AUdp: Boolean);
     { False when nobody answers, and at once while the delay after a failure lasts. }
     function Open: Boolean;
@@ -76,6 +86,8 @@ type
     property Udp: Boolean read FUdp;
     property Connections: Int64 read FConnections;
     property Attempts: Int64 read FAttempts;
+    { Why the last TLS connection or exchange failed; '' when none has. }
+    property LastError: string read FLastError;
   end;
 
   TSocketAppender = class(TLogAppender)
@@ -87,6 +99,7 @@ type
     function GetUdp: Boolean;
     function GetConnections: Int64;
     function GetAttempts: Int64;
+    function GetLastError: string;
   protected
     function Write(const Text: string): Boolean; override;
     { closes the connection: the next event opens a new one }
@@ -99,21 +112,90 @@ type
     property Port: Int read GetPort;
     property Udp: Boolean read GetUdp;
     function Connected: Boolean;
+    { TLS from now on (not with UDP): see TLogConnection. }
+    procedure UseTls(const CaFile, Name: string);
+    function Tls: Boolean;
     { How many connections were opened, and how many were tried. }
     property Connections: Int64 read GetConnections;
     property Attempts: Int64 read GetAttempts;
+    property LastError: string read GetLastError;
   end;
+
+(* Which TLS the connections use. If the program has installed a provider (GTlsProvider of
+  Net.Tls.Provider), that one. Otherwise OpenSSL 3 when the machine has it (libssl.so.3, loaded
+  at the first connection: TLS 1.2 and 1.3), and when it has not, the TLS of Blaise, which
+  needs no library and speaks TLS 1.3 only: a collector that stops at TLS 1.2 refuses it.
+  LogTlsUse says which one instead (nil: choose as above, again). *)
+procedure LogTlsUse(Provider: TTlsProvider);
+{ 'OpenSSL', 'Blaise (TLS 1.3 only)', 'the program''s'; '' before the first connection. }
+function LogTlsInUse: string;
 
 implementation
 
 const
   SOCK_DGRAM = 2;
-  { recv(2): look at what is there without taking it (the same number on Linux, the BSDs, macOS) }
-  MSG_PEEK = 2;
+  { poll(2): an error, the other side hung up, the other side will send no more (Linux) }
+  POLLERR = 8;
+  POLLHUP = 16;
+  POLLRDHUP = 8192;
+
+type
+  TPollOne = record
+    Handle: Int32;
+    Events: Int16;
+    Returned: Int16;
+  end;
+
+function c_poll(Handles: Pointer; Count: Int64; Timeout: Int32): Int32; external name 'poll';
 
 function WouldBlock(Count: Int64): Boolean; external name 'WouldBlock';
 function Interrupted(Count: Int64): Boolean; external name 'Interrupted';
 function c_getpeername(Handle: Int32; Address, AddressLength: Pointer): Int32; external name 'getpeername';
+
+var
+  ChosenTls: TTlsProvider;
+  ChosenName: string;
+
+procedure LogTlsUse(Provider: TTlsProvider);
+begin
+  ChosenTls := Provider;
+  ChosenName := '';
+  if Provider <> nil then
+    ChosenName := 'the program''s';
+end;
+
+function LogTlsInUse: string;
+begin
+  Result := ChosenName;
+end;
+
+{ A context that verifies the certificate of the other side. }
+function NewTlsContext: TTlsContext;
+var
+  Candidate: TTlsProvider;
+begin
+  if ChosenTls <> nil then
+    Exit(ChosenTls.CreateClientContext(True));
+  if GTlsProvider <> nil then
+  begin
+    ChosenName := 'the program''s';
+    Exit(GTlsProvider.CreateClientContext(True));
+  end;
+  Candidate := TOpenSSLProvider.Create();
+  try
+    Result := Candidate.CreateClientContext(True);
+    ChosenTls := Candidate;
+    ChosenName := 'OpenSSL';
+  except
+    on Missing: ETlsUnavailable do
+    begin
+      { no OpenSSL on this machine }
+      ChosenTls := TBlaiseTlsProvider.Create();
+      ChosenName := 'Blaise (TLS 1.3 only)';
+      Result := ChosenTls.CreateClientContext(True);
+    end;
+  end;
+end;
 
 function NowMillis: Int64;
 begin
@@ -138,6 +220,12 @@ begin
   FConnections := 0;
   FAttempts := 0;
   FStartAt := 0;
+  FTlsContext := nil;
+  FTlsConn := nil;
+  FLastError := '';
+  Tls := False;
+  TlsCaFile := '';
+  TlsName := '';
   ConnectTimeoutMs := 2000;
   WriteTimeoutMs := 2000;
   ReadTimeoutMs := 5000;
@@ -151,9 +239,65 @@ end;
 
 procedure TLogConnection.Shut;
 begin
+  if FTlsConn <> nil then
+  begin
+    { tells the other side that this is the end, if it listens: it does not wait for long }
+    try
+      FTlsConn.IoTimeoutMs := 200;
+      FTlsConn.Close();
+    except
+      on Problem: Exception do
+        FLastError := Problem.Message;
+    end;
+    FTlsConn := nil;
+    FTlsContext := nil;
+  end;
   if FHandle >= 0 then
     CloseSocket(FHandle);
   FHandle := -1;
+end;
+
+{ The handshake over a connection just opened. False, with LastError, when the certificate is
+  not trusted, is of another name, or the two sides have no version of TLS in common. }
+function TLogConnection.StartTls(Handle: Int): Boolean;
+var
+  Name: string;
+begin
+  Result := False;
+  try
+    FTlsContext := NewTlsContext();
+    if FTlsContext = nil then
+    begin
+      FLastError := 'TLS: no context';
+      Exit;
+    end;
+    if (TlsCaFile <> '') and not FTlsContext.TrustCertFile(TlsCaFile) then
+    begin
+      FLastError := 'TLS: no certificate could be read from ' + TlsCaFile;
+      Exit;
+    end;
+    Name := TlsName;
+    if Name = '' then
+      Name := FHost;
+    FTlsConn := FTlsContext.NewConn(Handle, Name);
+    if FTlsConn = nil then
+    begin
+      FLastError := 'TLS: no connection';
+      Exit;
+    end;
+    FTlsConn.IoTimeoutMs := AtLeastOne(ConnectTimeoutMs);
+    if not FTlsConn.Handshake() then
+    begin
+      FLastError := FTlsConn.LastError;
+      if FLastError = '' then
+        FLastError := 'TLS: the handshake failed';
+      Exit;
+    end;
+    Result := True;
+  except
+    on Problem: Exception do
+      FLastError := Problem.Message;
+  end;
 end;
 
 procedure TLogConnection.WaitBeforeRetrying;
@@ -186,6 +330,13 @@ begin
   if (FRetryAt > 0) and (NowMillis() < FRetryAt) then
     Exit;
   FAttempts := FAttempts + 1;
+  if Tls and (CurrentFiberTask() <> nil) then
+  begin
+    { the TLS of Blaise would park the fiber, with the lock of an appender held }
+    FLastError := 'TLS from inside a fiber: put the appender behind a TAsyncAppender';
+    WaitBeforeRetrying();
+    Exit;
+  end;
   Addresses := ResolveHost(FHost, UInt16(FPort));
   for Turn := 0 to Length(Addresses) - 1 do
   begin
@@ -206,6 +357,12 @@ begin
       PeerLength := 128;
       Reached := (WaitFd(Handle, True, AtLeastOne(ConnectTimeoutMs)) = 1) and (c_getpeername(Handle, @Peer, @PeerLength) = 0);
     end;
+    if Reached and Tls and not FUdp and not StartTls(Handle) then
+    begin
+      FTlsConn := nil;
+      FTlsContext := nil;
+      Reached := False;
+    end;
     if Reached then
     begin
       FHandle := Handle;
@@ -221,27 +378,41 @@ end;
 
 function TLogConnection.PeerLeft: Boolean;
 var
-  Count: Int64;
-  Peeked: array[0..7] of Byte;
+  One: TPollOne;
 begin
   if FHandle < 0 then
     Exit(True);
-  Count := Recv(FHandle, @Peeked, 1, MSG_PEEK);
-  if Count = 0 then
-    Exit(True);
-  { something to read, or nothing yet }
-  Result := (Count < 0) and not WouldBlock(Count) and not Interrupted(Count);
+  { asked of the system without waiting, and without touching what has arrived (over TLS the
+    other side has sent something, that nobody reads) }
+  One.Handle := FHandle;
+  One.Events := POLLRDHUP;
+  One.Returned := 0;
+  if c_poll(@One, 1, 0) <= 0 then
+    Exit(False);
+  Result := (One.Returned and (POLLRDHUP or POLLHUP or POLLERR)) <> 0;
 end;
 
 function TLogConnection.Send(const Text: string; out TimedOut: Boolean): Boolean;
 var
   Rest: Int;
-  Count: Int64;
+  Count, Started: Int64;
   Position: PChar;
 begin
   TimedOut := False;
   if FHandle < 0 then
     Exit(False);
+  if FTlsConn <> nil then
+  begin
+    Started := NowMillis();
+    FTlsConn.IoTimeoutMs := AtLeastOne(WriteTimeoutMs);
+    Result := FTlsConn.Write(Text);
+    if not Result then
+    begin
+      FLastError := FTlsConn.LastError;
+      TimedOut := NowMillis() - Started >= AtLeastOne(WriteTimeoutMs);
+    end;
+    Exit;
+  end;
   Rest := Length(Text);
   Position := PChar(Text);
   while Rest > 0 do
@@ -277,6 +448,11 @@ begin
   Result := '';
   if (FHandle < 0) or (Most < 1) then
     Exit;
+  if FTlsConn <> nil then
+  begin
+    FTlsConn.IoTimeoutMs := AtLeastOne(ReadTimeoutMs);
+    Exit(FTlsConn.Read(Most));
+  end;
   Buffer := GetMem(Most);
   try
     while True do
@@ -335,6 +511,23 @@ end;
 function TSocketAppender.GetAttempts: Int64;
 begin
   Result := FConnection.Attempts;
+end;
+
+function TSocketAppender.GetLastError: string;
+begin
+  Result := FConnection.LastError;
+end;
+
+procedure TSocketAppender.UseTls(const CaFile, Name: string);
+begin
+  FConnection.Tls := not FConnection.Udp;
+  FConnection.TlsCaFile := CaFile;
+  FConnection.TlsName := Name;
+end;
+
+function TSocketAppender.Tls: Boolean;
+begin
+  Result := FConnection.Tls;
 end;
 
 function TSocketAppender.Connected: Boolean;

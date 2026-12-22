@@ -33,7 +33,8 @@
    mail for an error, sent the way the program says with LogMailUse: to; subject, a pattern;
    triggerLevel, error if not said; bufferSize, how many lines before the error go with it;
    burstSummarizingSeconds, to count the errors that repeat instead of sending each;
-   maxPerHour), Socket (host, port; protocol = TCP, the default, or UDP; connectTimeoutMillis,
+   maxPerHour), Socket (host, port; protocol = TCP, the default, UDP or SSL, with
+   ssl.trustStore.location = a PEM file and ssl.hostName; connectTimeoutMillis,
    writeTimeoutMillis, reconnectionDelayMillis), Syslog (a Socket with the layout of syslog:
    format = RFC5424, the default, or BSD; facility, LOCAL0 if not said; appName; hostName;
    newLine; includeLogger; includeMDC, mdcId, enterpriseNumber for the context in RFC5424). Layout types: PatternLayout (the
@@ -398,7 +399,8 @@ var
   Mail: TMailAppender;
   Remote: TSocketAppender;
   Syslog: TSyslogLayout;
-  Protocol, Format: string;
+  Protocol, Format, Trusted: string;
+  Secure: Boolean;
   Facility: Int;
   Bytes: Int64;
 begin
@@ -519,14 +521,23 @@ begin
     if Entries.Find(Prefix + 'port') < 0 then
       raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the ' + Kind + ' appender ' + Id + ' has no port');
     Protocol := UpperCase(Trim(Entries.Take(Prefix + 'protocol')));
-    if (Protocol = 'SSL') or (Protocol = 'TLS') then
-      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'protocol'), 'the protocol is TCP or UDP: TLS is not there yet');
-    if (Protocol <> '') and (Protocol <> 'TCP') and (Protocol <> 'UDP') then
-      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'protocol'), 'the protocol is TCP or UDP');
+    Secure := (Protocol = 'SSL') or (Protocol = 'TLS');
+    if (Protocol <> '') and (Protocol <> 'TCP') and (Protocol <> 'UDP') and not Secure then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'protocol'), 'the protocol is TCP, UDP or SSL');
     Remote := TSocketAppender.Create(Name, Trim(Entries.Take(Prefix + 'host')),
       NeedNumber(Entries, Prefix + 'port', 1), Protocol = 'UDP', Layout);
     if Remote.Port > 65535 then
       raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'port'), 'a port is a number from 1 to 65535');
+    if Secure then
+    begin
+      if (Entries.Find(Prefix + 'ssl.verifyHostName') >= 0) and not NeedBoolean(Entries, Prefix + 'ssl.verifyHostName') then
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'ssl.verifyHostName'),
+          'the certificate is always verified: for one of your own, ssl.trustStore.location = the PEM file of who signed it');
+      Trusted := Trim(Entries.Take(Prefix + 'ssl.trustStore.location'));
+      if (Trusted <> '') and (GetFileKind(Trusted) <> fkFile) then
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'ssl.trustStore.location'), 'no such file: ' + Trusted);
+      Remote.UseTls(Trusted, Trim(Entries.Take(Prefix + 'ssl.hostName')));
+    end;
     if Entries.Find(Prefix + 'connectTimeoutMillis') >= 0 then
       Remote.ConnectTimeoutMs := NeedNumber(Entries, Prefix + 'connectTimeoutMillis', 1);
     if Entries.Find(Prefix + 'writeTimeoutMillis') >= 0 then

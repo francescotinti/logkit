@@ -227,7 +227,32 @@ inputs of Logstash, Vector and Fluent Bit read. It is log4j's `SocketAppender`.
   the next address, which is then the one used; the datagram before it is lost.
 - `Reopen` closes the connection: the next event opens a new one.
 
-No TLS yet, IPv4 and IPv6 as the system resolves the name.
+IPv4 and IPv6, as the system resolves the name.
+
+### TLS
+
+    Far := TSocketAppender.Create('far', 'logs.example.com', 6514, False, Layout);
+    Far.UseTls('/etc/shop/collector-ca.pem', '');    // '' and '': the system's certificates, the host's name
+
+- **The certificate of the other side is always verified**, and so is its name: there is no way
+  to turn that off. For a collector with a certificate of your own, give the PEM file of who
+  signed it; for an address in numbers, or a name that is not the one in the certificate, say
+  the name as the second argument.
+- **Which TLS**: OpenSSL 3 when the machine has it (`libssl.so.3`, loaded at the first
+  connection, not needed to start the program): TLS 1.2 and 1.3. When it has not, the TLS of
+  Blaise's library, written in Pascal: **TLS 1.3 only**, so a collector that stops at TLS 1.2
+  refuses the connection (`LastError` says `protocol_version`). If the program has installed a
+  provider of its own (`GTlsProvider`), that one. `LogTlsInUse` says which.
+- A connection that fails for its certificate is a failure like any other: counted, tried again
+  after the delay; `LastError` says why.
+- **Not from inside a fiber**: under Blaise's fiber scheduler the handshake would park the
+  fiber with the appender's lock held, so the connection is refused there (`LastError`). Put
+  the appender behind a `TAsyncAppender`, whose thread is not a fiber.
+- Not there: a certificate of the client, UDP (DTLS).
+
+Tested against a TLS server of the test program (Blaise's TLS 1.3, with the certificate of
+`src/test/tls`, made for the tests: its key is no secret) through both providers, and by hand
+against `openssl s_server` with `-tls1_2` and `-tls1_3`.
 
 ### Syslog
 
@@ -336,7 +361,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`, with `.gz` at the end to compress) |
 | `Memory` | `maxLines` |
 | `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
-| `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `SSL` is refused: no TLS yet |
+| `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `protocol` = `SSL` (or `TLS`) for TLS over TCP, with `ssl.trustStore.location` (a PEM file, not a Java key store) and `ssl.hostName`; `ssl.verifyHostName = false` is refused |
 | `Syslog` | a `Socket` with the layout of syslog: `host`, `port`, `protocol` and the timeouts as above; `format` = `RFC5424` (default; log4j's is `BSD`, which has no place for the context) or `BSD`; `facility` (`LOCAL0`); `appName`; `hostName` (the machine's); `newLine` (`true` over TCP, `false` over UDP); `includeLogger` (`true`); for RFC 5424 `includeMDC` (`true`), `mdcId` (`mdc`), `enterpriseNumber` (32473). No `layout.…` keys |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
@@ -379,7 +404,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (60 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (65 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.

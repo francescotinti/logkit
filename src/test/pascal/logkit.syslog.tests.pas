@@ -257,8 +257,6 @@ begin
   AssertEquals('4 true or false, not: yes', Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.newLine = yes' + #10));
   AssertEquals('4 a Syslog appender has its layout: format, facility, appName, not layout.…',
     Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.layout.pattern = %m%n' + #10));
-  AssertEquals('4 the protocol is TCP or UDP: TLS is not there yet',
-    Problem(Start + 'appender.sys.port = 6514' + #10 + 'appender.sys.protocol = SSL' + #10));
   { a Socket appender does not know the keys of syslog }
   AssertTrue(Pos('facility', Problem('appender.far.type = Socket' + #10 + 'appender.far.host = logs' + #10
     + 'appender.far.port = 514' + #10 + 'appender.far.facility = USER' + #10 + 'rootLogger = info, far' + #10)) > 0);

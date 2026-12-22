@@ -9,7 +9,8 @@ uses
   logkit.mail.tests,
   logkit.gzip.tests,
   logkit.socket.tests,
-  logkit.syslog.tests;
+  logkit.syslog.tests,
+  logkit.tls.tests;
 
 begin
   Halt(RunAll());
