@@ -71,11 +71,18 @@ reopens the files after another program has rotated them (`logrotate`), `CloseAl
 |---|---|
 | `TConsoleAppender` | standard error, or standard output |
 | `TFileAppender` | a file, added to at the end, created if missing; each event is one write, nothing waits in memory. A file that cannot be opened is an `ELogFile` at creation |
+| `TRollingFileAppender` | a file that is put aside when it passes `MaxBytes`, when the day changes (`Daily`), or both; `MaxFiles` says how many of those put aside are kept |
 | `TMemoryAppender` | the last `MaxLines` lines in memory: for tests, or a page that shows the latest |
 
 Every appender has a `Threshold`: events under it are not written by that appender (errors only
 in one file, everything in another). `Written` and `Failures` count: a line that cannot be
 written is counted, it does not stop the program that wanted to write it.
+
+Rolling by size alone uses the names of `logrotate`: `shop.log.1` is the newest, `shop.log.2`
+the one before. With `Daily` the file put aside takes the day of what it holds,
+`shop.log.2026-12-21`, and a number after it when a day has more than one
+(`shop.log.2026-12-21.2`); the oldest by time of last change are deleted. The day is the one of
+the place, or of `Offset` when `LocalTime` is false. Nothing is compressed.
 
 ## The pattern
 
@@ -95,6 +102,87 @@ A pattern that cannot be read is an `ELogPattern` with its position. An exceptio
 pattern that has no `%ex` is added at the end of the line. Control characters in messages,
 exceptions and attached values become `?`: what comes from outside cannot forge a line.
 
+## JSON
+
+`TJsonLayout` (unit `logkit.json`) writes each event as one line, for the programs that collect
+logs:
+
+    {"time":"2026-12-22T11:05:09.102Z","level":"INFO","logger":"shop.orders","message":"paid","error":{"class":"EDbError","message":"database is locked"},"context":{"request":"7f3a"}}
+
+The moment is in universal time; `error` and `context` are there only when the event has them.
+`Fixed('app', 'shop')` adds a member to every line.
+
+## The context of a piece of work
+
+What log4j calls the ThreadContext: values that every line of a request carries. Here it is not
+tied to the thread — in Blaise a fiber resumes on another thread, and a logging library should
+not bring the scheduler with it. The piece of work owns a `TLogContext` and logs through loggers
+bound to it (unit `logkit.context`):
+
+    Context := TLogContext.Create();
+    Context.Put('request', RequestId);
+    Log := GetBoundLogger('shop.orders', Context);
+    Log.Info('order confirmed');          // carries request=…
+    Context.Put('user', UserName);        // from here on, the user too
+
+A `TBoundLogger` is a small object: one for each request is fine. A context belongs to one piece
+of work and is not protected for several threads at once.
+
+## Configuration from a file
+
+Unit `logkit.config`, in the style of log4j2's `.properties`:
+
+    property.folder = ${env:SHOP_LOGS:-/var/log/shop}
+
+    appender.console.type = Console
+    appender.console.layout.pattern = %d %-5p %c - %m%n
+
+    appender.file.type = RollingFile
+    appender.file.name = main
+    appender.file.fileName = ${folder}/shop.log
+    appender.file.layout.type = JsonLayout
+    appender.file.policies.size.size = 10MB
+    appender.file.policies.time.interval = 1
+    appender.file.strategy.max = 14
+    appender.file.filter.threshold.level = info
+
+    rootLogger.level = info
+    rootLogger.appenderRef.a.ref = console
+    rootLogger.appenderRef.b.ref = main
+
+    logger.orders.name = shop.orders
+    logger.orders.level = debug
+    logger.orders.additivity = false
+    logger.orders.appenderRef.a.ref = main
+
+| | |
+|---|---|
+| `Console` | `target` = `SYSTEM_ERR` (default) or `SYSTEM_OUT` |
+| `File` | `fileName` |
+| `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day; `strategy.max` |
+| `Memory` | `maxLines` |
+| every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
+
+`rootLogger = info, console, main` is the short form. `${name}` is a property of the file,
+`${env:NAME}` a variable of the environment, `${env:NAME:-text}` with what to use when it is
+not set. Lines that start with `#` or `!` are comments.
+
+    LogConfigureFile(LogRepository(), 'log.properties');
+
+    Config := TLogConfigFile.Create(LogRepository(), 'log.properties');
+    Config.Load();
+    …
+    Config.ReloadIfChanged();     // every few seconds: applies the file if its text changed
+
+Applying a configuration replaces all of the one in force; loggers already held by the program
+stay valid. Nothing is applied unless everything is right: an unknown key, a level that does not
+exist, a file that cannot be opened are an `ELogConfig` with the line (`Line`, `Problem`), and
+what was in force stays. A wrong file is reported once by `ReloadIfChanged`, not at every call.
+
+Not from log4j2: `filePattern`, compression, intervals other than a day, filters other than the
+threshold, asynchronous appenders, `monitorInterval` (the program calls `ReloadIfChanged` when
+it wants).
+
 ## Threads
 
 Delivering an event and every change of levels or appenders happen under one lock of the
@@ -105,15 +193,12 @@ time of a write.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (15 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (27 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.
 
-Not tested here: several threads logging at once (it is tested under load in Pascal Server
-Pages, which uses this library).
-
-## Coming
-
-Rolling files (by size and by day), a JSON layout, a context that follows a request, and
-configuration from a `.properties` file in the style of log4j2.
+Tested with eight threads logging at once into a rolling file (every line arrives whole, once).
+Not tested: two programs writing the same rolling file (each would put it aside on its own: give
+each program its file), a disk that fills up, a day that changes while the program runs for real
+(the tests give the events their moment).
