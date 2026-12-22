@@ -8,7 +8,7 @@ unit logkit.appender;
 interface
 
 uses
-  SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, logkit.event, logkit.layout;
+  SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, logkit.lock, logkit.event, logkit.layout;
 
 type
   { A log file that cannot be opened. }
@@ -24,11 +24,17 @@ type
     FLayout: TLogLayout;
     FWritten, FFailures: Int64;
   protected
+    { Each appender has its lock: the text of an event is composed outside it, by the thread
+      that logs; only writing it (and rolling, reopening, closing) happens inside. What the
+      methods below do is always done with the lock held. }
+    FLock: TLogLock;
     { Writes the text of one event; false if it could not. The base class writes nowhere. }
     function Write(const Text: string): Boolean; virtual;
     { Called before Write, with the event and its text: for an appender that must do something
       first (roll a file). }
     procedure Prepare(Event: TLogEvent; const Text: string); virtual;
+    procedure DoReopen; virtual;
+    procedure DoClose; virtual;
   public
     { Events under this level are not written by this appender (llTrace: all of them). }
     Threshold: TLogLevel;
@@ -36,8 +42,8 @@ type
     procedure Append(Event: TLogEvent);
     { For an appender on a file that another program rotates (logrotate): closes and opens
       again. Nothing to do for the others. }
-    procedure Reopen; virtual;
-    procedure Close; virtual;
+    procedure Reopen;
+    procedure Close;
     property Name: string read FName;
     property Layout: TLogLayout read FLayout;
     { How many events were written, and how many could not be. }
@@ -63,11 +69,12 @@ type
     FHandle: Int32;
     function Write(const Text: string): Boolean; override;
     procedure OpenFile;
+    procedure DoReopen; override;
+    procedure DoClose; override;
   public
     { An ELogFile if the file cannot be opened. }
     constructor Create(const AName, AFileName: string; ALayout: TLogLayout);
-    procedure Reopen; override;
-    procedure Close; override;
+    destructor Destroy; override;
     property FileName: string read FFileName;
   end;
 
@@ -91,6 +98,7 @@ type
   protected
     procedure Prepare(Event: TLogEvent; const Text: string); override;
     function Write(const Text: string): Boolean; override;
+    procedure DoReopen; override;
   public
     MaxBytes: Int64;
     MaxFiles: Int;
@@ -98,7 +106,6 @@ type
     LocalTime: Boolean;
     Offset: TTimeZoneOffset;
     constructor Create(const AName, AFileName: string; ALayout: TLogLayout);
-    procedure Reopen; override;
     { How many times the file was put aside. }
     Rolls: Int;
   end;
@@ -166,6 +173,7 @@ begin
   Threshold := llTrace;
   FWritten := 0;
   FFailures := 0;
+  FLock := TLogLock.Create();
 end;
 
 function TLogAppender.Write(const Text: string): Boolean;
@@ -186,26 +194,61 @@ begin
     Exit;
   { a log line that cannot be written must not stop the program that wanted to write it }
   Done := False;
+  Text := '';
   try
+    { composed by the thread that logs, outside the lock: only the write waits its turn }
     Text := FLayout.Format(Event);
-    Prepare(Event, Text);
-    Done := Write(Text);
   except
     on E: Exception do
-      Done := False;
+      Text := '';
   end;
-  if Done then
-    FWritten := FWritten + 1
-  else
-    FFailures := FFailures + 1;
+  FLock.Lock();
+  try
+    try
+      if Text <> '' then
+      begin
+        Prepare(Event, Text);
+        Done := Write(Text);
+      end;
+    except
+      on E: Exception do
+        Done := False;
+    end;
+    if Done then
+      FWritten := FWritten + 1
+    else
+      FFailures := FFailures + 1;
+  finally
+    FLock.Unlock();
+  end;
+end;
+
+procedure TLogAppender.DoReopen;
+begin
+end;
+
+procedure TLogAppender.DoClose;
+begin
 end;
 
 procedure TLogAppender.Reopen;
 begin
+  FLock.Lock();
+  try
+    DoReopen();
+  finally
+    FLock.Unlock();
+  end;
 end;
 
 procedure TLogAppender.Close;
 begin
+  FLock.Lock();
+  try
+    DoClose();
+  finally
+    FLock.Unlock();
+  end;
 end;
 
 constructor TConsoleAppender.Create(const AName: string; ALayout: TLogLayout; ToStdOut: Boolean = False);
@@ -247,17 +290,26 @@ begin
   Result := WriteAll(FHandle, Text);
 end;
 
-procedure TFileAppender.Reopen;
+procedure TFileAppender.DoReopen;
 begin
-  Close();
+  DoClose();
   FHandle := _FdOpenAppend(Pointer(FFileName));
 end;
 
-procedure TFileAppender.Close;
+procedure TFileAppender.DoClose;
 begin
   if FHandle >= 0 then
     _FdClose(FHandle);
   FHandle := -1;
+end;
+
+{ An appender nobody holds any more does not keep its file open. }
+destructor TFileAppender.Destroy;
+begin
+  if FHandle >= 0 then
+    _FdClose(FHandle);
+  FHandle := -1;
+  inherited Destroy();
 end;
 
 function c_unlink(Path: Pointer): Int32; external name 'unlink';
@@ -283,9 +335,9 @@ begin
     Result := LogFormatMoment('yyyy-MM-dd', Moment, Offset);
 end;
 
-procedure TRollingFileAppender.Reopen;
+procedure TRollingFileAppender.DoReopen;
 begin
-  inherited Reopen();
+  inherited DoReopen();
   { someone else may have moved the file: measure again }
   FSize := -1;
 end;
@@ -374,7 +426,7 @@ var
   Target: string;
   Number: Int;
 begin
-  Close();
+  DoClose();
   if GetFileKind(FFileName) = fkFile then
   begin
     if Daily then
@@ -443,13 +495,23 @@ var
   Index: Int;
 begin
   Result := TList<String>.Create();
-  for Index := 0 to FLines.Count - 1 do
-    Result.Add(FLines[Index]);
+  FLock.Lock();
+  try
+    for Index := 0 to FLines.Count - 1 do
+      Result.Add(FLines[Index]);
+  finally
+    FLock.Unlock();
+  end;
 end;
 
 function TMemoryAppender.Count: Int;
 begin
-  Result := FLines.Count;
+  FLock.Lock();
+  try
+    Result := FLines.Count;
+  finally
+    FLock.Unlock();
+  end;
 end;
 
 function TMemoryAppender.Text: string;
@@ -458,14 +520,24 @@ var
   Index: Int;
 begin
   Builder := TStringBuilder.Create();
-  for Index := 0 to FLines.Count - 1 do
-    Builder.Append(FLines[Index]);
+  FLock.Lock();
+  try
+    for Index := 0 to FLines.Count - 1 do
+      Builder.Append(FLines[Index]);
+  finally
+    FLock.Unlock();
+  end;
   Result := Builder.ToString();
 end;
 
 procedure TMemoryAppender.Clear;
 begin
-  FLines.Clear();
+  FLock.Lock();
+  try
+    FLines.Clear();
+  finally
+    FLock.Unlock();
+  end;
 end;
 
 end.

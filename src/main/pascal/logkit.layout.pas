@@ -95,72 +95,83 @@ begin
   Result := Event.Message + #10;
 end;
 
-function Padded(Value, Width: Int): string;
+{ Value in Width decimal digits, with zeros in front. }
+procedure AppendDigits(Builder: TStringBuilder; Value, Width: Int);
+var
+  Divisor, Position, Rest: Int;
 begin
-  Result := IntToStr(Value);
-  while Length(Result) < Width do
-    Result := '0' + Result;
+  Divisor := 1;
+  for Position := 2 to Width do
+    Divisor := Divisor * 10;
+  Rest := Value;
+  if Rest < 0 then
+    Rest := 0;
+  Rest := Rest mod (Divisor * 10);
+  while Divisor > 0 do
+  begin
+    Builder.AppendByte(48 + Rest div Divisor);
+    Rest := Rest mod Divisor;
+    Divisor := Divisor div 10;
+  end;
+end;
+
+{ How many times the byte at Position is repeated from there on, up to Most. }
+function RunLength(const Text: string; Position, Most: Int): Int;
+begin
+  Result := 1;
+  while (Result < Most) and (Position + Result < Length(Text)) and (Text[Position + Result] = Text[Position]) do
+    Result := Result + 1;
 end;
 
 function LogFormatMoment(const DateFormat: string; Moment: TInstant; Offset: TTimeZoneOffset): string;
 var
   Builder: TStringBuilder;
   Local: TDateTime;
-  Position: Int;
+  Position, Code, Run: Int;
 begin
   Local := Moment.ToLocalDateTime(Offset);
   Builder := TStringBuilder.Create();
   Position := 0;
   while Position < Length(DateFormat) do
   begin
-    if Copy(DateFormat, Position, 4) = 'yyyy' then
+    Code := DateFormat[Position];
+    Run := 1;
+    { y M d H m s S X: the only letters that may mean something }
+    if (Code = 121) or (Code = 83) or (Code = 88) then
+      Run := RunLength(DateFormat, Position, 4)
+    else if (Code = 77) or (Code = 100) or (Code = 72) or (Code = 109) or (Code = 115) then
+      Run := RunLength(DateFormat, Position, 2);
+    if (Code = 121) and (Run = 4) then
+      AppendDigits(Builder, Local.Date.Year, 4)
+    else if (Code = 83) and (Run >= 3) then
     begin
-      Builder.Append(Padded(Local.Date.Year, 4));
-      Position := Position + 4;
+      AppendDigits(Builder, Local.Time.Nanosecond div 1000000, 3);
+      Run := 3;
     end
-    else if Copy(DateFormat, Position, 3) = 'SSS' then
-    begin
-      Builder.Append(Padded(Local.Time.Nanosecond div 1000000, 3));
-      Position := Position + 3;
-    end
-    else if Copy(DateFormat, Position, 3) = 'XXX' then
+    else if (Code = 88) and (Run >= 3) then
     begin
       if Offset.TotalSeconds = 0 then
         Builder.Append('+00:00')
       else
         Builder.Append(Offset.ToString());
-      Position := Position + 3;
+      Run := 3;
     end
-    else if Copy(DateFormat, Position, 2) = 'MM' then
-    begin
-      Builder.Append(Padded(Local.Date.Month, 2));
-      Position := Position + 2;
-    end
-    else if Copy(DateFormat, Position, 2) = 'dd' then
-    begin
-      Builder.Append(Padded(Local.Date.Day, 2));
-      Position := Position + 2;
-    end
-    else if Copy(DateFormat, Position, 2) = 'HH' then
-    begin
-      Builder.Append(Padded(Local.Time.Hour, 2));
-      Position := Position + 2;
-    end
-    else if Copy(DateFormat, Position, 2) = 'mm' then
-    begin
-      Builder.Append(Padded(Local.Time.Minute, 2));
-      Position := Position + 2;
-    end
-    else if Copy(DateFormat, Position, 2) = 'ss' then
-    begin
-      Builder.Append(Padded(Local.Time.Second, 2));
-      Position := Position + 2;
-    end
+    else if (Code = 77) and (Run = 2) then
+      AppendDigits(Builder, Local.Date.Month, 2)
+    else if (Code = 100) and (Run = 2) then
+      AppendDigits(Builder, Local.Date.Day, 2)
+    else if (Code = 72) and (Run = 2) then
+      AppendDigits(Builder, Local.Time.Hour, 2)
+    else if (Code = 109) and (Run = 2) then
+      AppendDigits(Builder, Local.Time.Minute, 2)
+    else if (Code = 115) and (Run = 2) then
+      AppendDigits(Builder, Local.Time.Second, 2)
     else
     begin
-      Builder.AppendByte(DateFormat[Position]);
-      Position := Position + 1;
+      Builder.AppendByte(Code);
+      Run := 1;
     end;
+    Position := Position + Run;
   end;
   Result := Builder.ToString();
 end;

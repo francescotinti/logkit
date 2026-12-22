@@ -429,18 +429,33 @@ begin
   end;
 end;
 
+(* The lock of the repository is held only to see which appenders the event goes to; each
+   appender then composes the text outside any lock and writes it under its own. Threads that
+   log to different files do not wait for each other, and those on the same file wait only for
+   the write. *)
 procedure TLogRepository.Deliver(Logger: TLogger; Event: TLogEvent);
 var
   Current: TLogger;
   Index: Int;
+  First: TLogAppender;
+  Others: TList<TLogAppender>;
 begin
+  First := nil;
+  Others := nil;
   FLock.Lock();
   try
     Current := Logger;
     while Current <> nil do
     begin
       for Index := 0 to Current.FAppenders.Count - 1 do
-        Current.FAppenders[Index].Append(Event);
+        if First = nil then
+          First := Current.FAppenders[Index]
+        else
+        begin
+          if Others = nil then
+            Others := TList<TLogAppender>.Create();
+          Others.Add(Current.FAppenders[Index]);
+        end;
       if not Current.FAdditive then
         Current := nil
       else
@@ -449,6 +464,11 @@ begin
   finally
     FLock.Unlock();
   end;
+  if First <> nil then
+    First.Append(Event);
+  if Others <> nil then
+    for Index := 0 to Others.Count - 1 do
+      Others[Index].Append(Event);
 end;
 
 { Every appender once, also when several loggers share it; with the lock held. }
