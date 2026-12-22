@@ -35,8 +35,8 @@
    burstSummarizingSeconds, to count the errors that repeat instead of sending each;
    maxPerHour), Socket (host, port; protocol = TCP, the default, or UDP; connectTimeoutMillis,
    writeTimeoutMillis, reconnectionDelayMillis), Syslog (a Socket with the layout of syslog:
-   format = BSD, the default, or RFC5424; facility, LOCAL0 if not said; appName; hostName;
-   newLine; includeMDC, mdcId, enterpriseNumber for the context in RFC5424). Layout types: PatternLayout (the
+   format = RFC5424, the default, or BSD; facility, LOCAL0 if not said; appName; hostName;
+   newLine; includeLogger; includeMDC, mdcId, enterpriseNumber for the context in RFC5424). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -509,8 +509,9 @@ begin
           'a Syslog appender has its layout: format, facility, appName, not layout.…');
       Format := UpperCase(Trim(Entries.Take(Prefix + 'format')));
       if (Format <> '') and (Format <> 'BSD') and (Format <> 'RFC5424') then
-        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'format'), 'the format is BSD or RFC5424');
-      Syslog := TSyslogLayout.Create(Format = 'RFC5424');
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'format'), 'the format is RFC5424 or BSD');
+      { not log4j's default, which is BSD: that format has no place for the context of an event }
+      Syslog := TSyslogLayout.Create(Format <> 'BSD');
       Layout := Syslog;
     end;
     if Trim(Entries.Take(Prefix + 'host')) = '' then
@@ -548,6 +549,8 @@ begin
         Syslog.AppName := Trim(Entries.Take(Prefix + 'appName'));
       if Entries.Find(Prefix + 'hostName') >= 0 then
         Syslog.HostName := Trim(Entries.Take(Prefix + 'hostName'));
+      if Entries.Find(Prefix + 'includeLogger') >= 0 then
+        Syslog.IncludeLogger := NeedBoolean(Entries, Prefix + 'includeLogger');
       if Entries.Find(Prefix + 'includeMDC') >= 0 then
         Syslog.IncludeContext := NeedBoolean(Entries, Prefix + 'includeMDC');
       if Entries.Find(Prefix + 'mdcId') >= 0 then

@@ -239,8 +239,8 @@ No TLS yet, IPv4 and IPv6 as the system resolves the name.
 `TSyslogLayout` (unit `logkit.syslog`) composes syslog messages, for a socket appender that
 sends to rsyslog, syslog-ng or the collector of a cloud. It is log4j's `SyslogAppender`.
 
-    <134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [mdc@32473 request="7f3a"] paid
-    <134>Dec 22 11:05:09 web1 shop[4242]: paid
+    <134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [mdc@32473 logger="shop.orders" request="7f3a"] paid
+    <134>Dec 22 11:05:09 web1 shop[4242]: shop.orders - paid
 
 - The priority is `Facility` × 8 + the severity: `FATAL` 2, `ERROR` 3, `WARN` 4, `INFO` 6,
   `DEBUG` and `TRACE` 7. `Facility` is `LOCAL0` (16) if not said; `LogSyslogFacility` gives
@@ -249,8 +249,10 @@ sends to rsyslog, syslog-ng or the collector of a cloud. It is log4j's `SyslogAp
 - RFC 5424 carries the context of the event as structured data (`IncludeContext`, `ContextId`,
   `EnterpriseNumber`: 32473, the number reserved for examples, unless you say yours). The BSD
   format has no place for it, nor for the year and the milliseconds.
-- An exception follows the message (`paid EDbError: database is locked`). The logger's name is
-  not written. A message is always one line: control characters become spaces.
+- The logger's name is the first of the structured data (RFC 5424) or stands in front of the
+  message (BSD), unless `IncludeLogger` is false.
+- An exception follows the message (`paid EDbError: database is locked`). A message is always
+  one line: control characters become spaces.
 - Over TCP messages are told apart by the end of line (`NewLine`); the length in front (the
   other way of RFC 6587) is not there.
 
@@ -335,7 +337,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `Memory` | `maxLines` |
 | `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
 | `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `SSL` is refused: no TLS yet |
-| `Syslog` | a `Socket` with the layout of syslog: `host`, `port`, `protocol` and the timeouts as above; `format` = `BSD` (default) or `RFC5424`; `facility` (`LOCAL0`); `appName`; `hostName` (the machine's); `newLine` (`true` over TCP, `false` over UDP); for RFC 5424 `includeMDC` (`true`), `mdcId` (`mdc`), `enterpriseNumber` (32473). No `layout.…` keys |
+| `Syslog` | a `Socket` with the layout of syslog: `host`, `port`, `protocol` and the timeouts as above; `format` = `RFC5424` (default; log4j's is `BSD`, which has no place for the context) or `BSD`; `facility` (`LOCAL0`); `appName`; `hostName` (the machine's); `newLine` (`true` over TCP, `false` over UDP); `includeLogger` (`true`); for RFC 5424 `includeMDC` (`true`), `mdcId` (`mdc`), `enterpriseNumber` (32473). No `layout.…` keys |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 

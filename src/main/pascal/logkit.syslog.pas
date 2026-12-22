@@ -4,19 +4,19 @@
 
    RFC 5424 (Rfc5424 = True):
 
-     <134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [mdc@32473 request="7f3a"] paid
+     <134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [mdc@32473 logger="shop.orders" request="7f3a"] paid
 
    that is <priority>version, moment, host, application, process, message id (always -),
-   structured data (the context of the event, when IncludeContext; - when there is none) and
-   the message. The priority is facility * 8 + severity; the severity comes from the level:
+   structured data (the logger's name, when IncludeLogger, and the context of the event, when
+   IncludeContext; - when there is neither) and the message. The priority is facility * 8 + severity; the severity comes from the level:
    FATAL 2 (critical), ERROR 3, WARN 4, INFO 6, DEBUG and TRACE 7.
 
    BSD, the old format of RFC 3164 (Rfc5424 = False), with no year, no fraction and no context:
 
-     <134>Dec 22 11:05:09 web1 shop[4242]: paid
+     <134>Dec 22 11:05:09 web1 shop[4242]: shop.orders - paid
 
-   An exception logged with the message follows it: "paid EDbError: database is locked".
-   The logger's name is not in the message: put it in the context if the server must see it.
+   (the logger's name in front of the message, when IncludeLogger). An exception logged with
+   the message follows it: "paid EDbError: database is locked".
    A message is always one line: control characters, ends of line among them, become spaces.
    NewLine adds an end of line after each message: over TCP that is how a server tells where
    one ends (the other way of RFC 6587, the length in front, is not here); over UDP a datagram
@@ -44,6 +44,8 @@ type
     Facility: Int;
     { '' is written as - (RFC 5424) or left out (BSD) }
     AppName, HostName, ProcessId: string;
+    { the logger's name: first of the structured data (RFC 5424), in front of the message (BSD) }
+    IncludeLogger: Boolean;
     IncludeContext: Boolean;
     ContextId: string;
     EnterpriseNumber: Int;
@@ -147,6 +149,7 @@ begin
   AppName := '';
   HostName := LogHostName();
   ProcessId := IntToStr(GetProcessID());
+  IncludeLogger := True;
   IncludeContext := True;
   ContextId := 'mdc';
   EnterpriseNumber := LogSyslogExampleEnterprise;
@@ -182,16 +185,28 @@ end;
 function TSyslogLayout.StructuredData(Event: TLogEvent): string;
 var
   Builder: TStringBuilder;
-  Index, Position, Code: Int;
+  Index, First, Last, Position, Code: Int;
   Name, Value: string;
+  WithContext: Boolean;
 begin
-  if not IncludeContext or (Event.ContextKeys = nil) or (Event.ContextKeys.Count = 0) then
+  WithContext := IncludeContext and (Event.ContextKeys <> nil) and (Event.ContextKeys.Count > 0);
+  if not WithContext and not IncludeLogger then
     Exit('-');
   Builder := TStringBuilder.Create();
   Builder.Append('[' + Header(ContextId, 20) + '@' + IntToStr(EnterpriseNumber));
-  for Index := 0 to Event.ContextKeys.Count - 1 do
+  { -1 is the logger's name, then the values of the context }
+  First := 0;
+  if IncludeLogger then
+    First := -1;
+  Last := -1;
+  if WithContext then
+    Last := Event.ContextKeys.Count - 1;
+  for Index := First to Last do
   begin
-    Name := Header(Event.ContextKeys[Index], 32);
+    if Index < 0 then
+      Name := 'logger'
+    else
+      Name := Header(Event.ContextKeys[Index], 32);
     Builder.AppendByte(32);
     for Position := 0 to Length(Name) - 1 do
     begin
@@ -202,7 +217,10 @@ begin
         Builder.AppendByte(Code);
     end;
     Builder.Append('="');
-    Value := OneLine(Event.ContextValues[Index]);
+    if Index < 0 then
+      Value := OneLine(Event.LoggerName)
+    else
+      Value := OneLine(Event.ContextValues[Index]);
     for Position := 0 to Length(Value) - 1 do
     begin
       Code := Value[Position];
@@ -268,6 +286,8 @@ begin
         Builder.Append('[' + Header(ProcessId, 20) + ']');
       Builder.Append(': ');
     end;
+    if IncludeLogger and (Event.LoggerName <> '') then
+      Builder.Append(OneLine(Event.LoggerName) + ' - ');
     Builder.Append(Message);
   end;
   if NewLine then

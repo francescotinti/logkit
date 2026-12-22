@@ -45,6 +45,7 @@ begin
   Result.HostName := 'web1';
   Result.AppName := 'shop';
   Result.ProcessId := '4242';
+  Result.IncludeLogger := False;
 end;
 
 function TLogkitSyslogTests.Problem(const Text: string): string;
@@ -117,8 +118,18 @@ begin
   Event.ContextKeys.Delete(1);
   Event.ContextValues.Delete(1);
   AssertEquals('<134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [ctx@99999 request="7f3a"] paid', Layout.Format(Event));
+  { the logger's name comes first, also when there is no context or it is not wanted }
+  Layout.IncludeLogger := True;
+  AssertEquals('<134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [ctx@99999 logger="shop.orders" request="7f3a"] paid',
+    Layout.Format(Event));
+  AssertEquals('<134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [ctx@99999 logger="shop.orders"] paid',
+    Layout.Format(NewEvent(llInfo, 'paid')));
   Layout.IncludeContext := False;
+  AssertEquals('<134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [ctx@99999 logger="shop.orders"] paid', Layout.Format(Event));
+  Layout.IncludeLogger := False;
   AssertEquals('<134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - - paid', Layout.Format(Event));
+  { as it is made: with the logger }
+  AssertTrue(TSyslogLayout.Create(True).IncludeLogger);
 end;
 
 procedure TLogkitSyslogTests.TestBsd;
@@ -146,6 +157,10 @@ begin
   AssertEquals('<30>Dec 22 11:05:09 web1 shop: paid', Layout.Format(NewEvent(llInfo, 'paid')));
   Layout.AppName := '';
   AssertEquals('<30>Dec 22 11:05:09 web1 paid', Layout.Format(NewEvent(llInfo, 'paid')));
+  { the logger's name in front of the message }
+  Layout := NewLayout(False);
+  Layout.IncludeLogger := True;
+  AssertEquals('<134>Dec 22 11:05:09 web1 shop[4242]: shop.orders - paid', Layout.Format(NewEvent(llInfo, 'paid')));
 end;
 
 procedure TLogkitSyslogTests.TestFacilitiesAndSeverities;
@@ -197,7 +212,6 @@ begin
     Start
     + 'appender.sys.port = ' + IntToStr(Ntohs(Address.sin_port)) + #10
     + 'appender.sys.protocol = UDP' + #10
-    + 'appender.sys.format = RFC5424' + #10
     + 'appender.sys.facility = local3' + #10
     + 'appender.sys.appName = shop' + #10
     + 'appender.sys.hostName = web1' + #10
@@ -208,11 +222,11 @@ begin
   Received := RecvString(Receiver, 2000);
   { LOCAL3 is 19: 19 * 8 + 4 }
   AssertEquals('<156>1 ', Copy(Received, 0, 7));
-  AssertTrue(EndsStr(' web1 shop ' + IntToStr(GetProcessID()) + ' - - the shelf is empty', Received));
+  AssertTrue(EndsStr(' web1 shop ' + IntToStr(GetProcessID()) + ' - [psp@12345 logger="shop.orders"] the shelf is empty', Received));
   Repository.CloseAll();
   CloseSocket(Receiver);
 
-  { over TCP, the old format if nothing is said, and an end of line after each }
+  { over TCP an end of line after each; the old format, without the logger }
   Listener := TcpListenEphemeral(INADDR_LOOPBACK, 8, Port);
   Repository := TLogRepository.Create();
   LogConfigure(Repository,
@@ -220,6 +234,8 @@ begin
     + 'appender.sys.port = ' + IntToStr(Port) + #10
     + 'appender.sys.appName = shop' + #10
     + 'appender.sys.hostName = web1' + #10
+    + 'appender.sys.format = bsd' + #10
+    + 'appender.sys.includeLogger = false' + #10
     + 'rootLogger = info, sys' + #10);
   Repository.GetLogger('shop.orders').Error('one');
   Repository.GetLogger('shop.orders').Info('two');
@@ -235,7 +251,7 @@ begin
   AssertEquals('accepted', Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.protocol = UDP' + #10
     + 'appender.sys.newLine = true' + #10 + 'appender.sys.includeMDC = false' + #10 + 'rootLogger = info, sys' + #10));
   AssertEquals('1 the Syslog appender sys has no port', Problem(Start));
-  AssertEquals('4 the format is BSD or RFC5424', Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.format = RFC3164' + #10));
+  AssertEquals('4 the format is RFC5424 or BSD', Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.format = RFC3164' + #10));
   AssertEquals('4 not a facility (LOCAL0 to LOCAL7, USER, DAEMON, AUTH…)',
     Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.facility = LOCAL9' + #10));
   AssertEquals('4 true or false, not: yes', Problem(Start + 'appender.sys.port = 514' + #10 + 'appender.sys.newLine = yes' + #10));
