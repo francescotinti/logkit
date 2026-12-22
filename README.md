@@ -138,10 +138,11 @@ it. It is log4j's `AsyncAppender`.
 - `Flush` returns when everything that was in the queue has been written. `Waits` and
   `Highest` say how many times a thread waited for room and the most the queue held.
 
-What it buys depends on the disk. On a fast one, nothing that can be measured: with Pascal
-Server Pages answering 80 000 requests a second and logging each as JSON into a rolling file,
-the queue made no difference (the write is already a small part of a request). It is for a
-slow or irregular disk, where a write can take milliseconds; that case was not measured.
+What it buys depends on the disk. On a fast one it costs a little instead: with Pascal Server
+Pages answering 80 000 requests a second and logging each as JSON into a rolling file, the
+queue made the server between 0 and 5% slower over two series of runs (the write is already a
+small part of a request, and the queue adds a copy of the event and a second thread). It is for
+a slow or irregular disk, where a write can take milliseconds; that case was not measured.
 
 ## A mail for an error
 
