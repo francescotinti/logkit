@@ -21,7 +21,9 @@
      TAsyncAppender (unit logkit.async) when that matters.
 
    UDP: one datagram per event, at most 65507 bytes of text (a longer one fails); nobody says
-   whether it arrived.
+   whether it arrived. When the system reports that the last one was refused (nobody listens
+   there), the event is sent again to the next address of the name, if it has more than one:
+   "localhost" is often ::1 before 127.0.0.1.
 
    The name of the host is looked up at every connection, with the system's resolver. *)
 unit logkit.socket;
@@ -45,6 +47,8 @@ type
     { no connection is tried before this moment (milliseconds); 0: no wait }
     FRetryAt: Int64;
     FConnections, FAttempts: Int64;
+    { which of the addresses of the name is tried first }
+    FStartAt: Int;
     function Open: Boolean;
     procedure Shut;
     function PeerLeft: Boolean;
@@ -93,6 +97,7 @@ begin
   FRetryAt := 0;
   FConnections := 0;
   FAttempts := 0;
+  FStartAt := 0;
   ConnectTimeoutMs := 2000;
   WriteTimeoutMs := 2000;
   ReconnectDelayMs := 5000;
@@ -121,7 +126,7 @@ end;
 function TSocketAppender.Open: Boolean;
 var
   Addresses: TResolvedAddrs;
-  Index, Handle, Waiting: Int;
+  Index, Turn, Handle, Waiting: Int;
   PeerLength: Int32;
   Peer: array[0..127] of Byte;
   Reached: Boolean;
@@ -134,8 +139,9 @@ begin
   if Waiting < 1 then
     Waiting := 1;
   Addresses := ResolveHost(FHost, UInt16(FPort));
-  for Index := 0 to Length(Addresses) - 1 do
+  for Turn := 0 to Length(Addresses) - 1 do
   begin
+    Index := (FStartAt + Turn) mod Length(Addresses);
     if FUdp then
       Handle := Socket(Addresses[Index].Family, SOCK_DGRAM, 0)
     else
@@ -157,6 +163,7 @@ begin
       FHandle := Handle;
       FConnections := FConnections + 1;
       FRetryAt := 0;
+      FStartAt := Index;
       Exit(True);
     end;
     CloseSocket(Handle);
@@ -233,6 +240,10 @@ begin
     WaitBeforeRetrying();
     Exit(False);
   end;
+  { UDP "connects" to any address, also one where nobody listens (a name with an IPv6 and an
+    IPv4 address, a collector on one of them): after a refusal the next address is tried first }
+  if FUdp then
+    FStartAt := FStartAt + 1;
   { the connection was gone and nobody had said so: once more on a new one }
   if not Open() then
     Exit(False);

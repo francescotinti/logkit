@@ -205,6 +205,7 @@ var
   Remote: TSocketAppender;
   Long: TStringBuilder;
   Index: Int;
+  Arrived: string;
 begin
   Receiver := Socket(AF_INET, 2, 0);
   AssertTrue(Receiver >= 0);
@@ -227,6 +228,16 @@ begin
   AssertEquals(1, Int(Remote.Failures));
   Remote.Append(NewEvent(llInfo, 'three'));
   AssertEquals('INFO three' + #10, RecvString(Receiver, 2000));
+  Remote.Close();
+  { a name with more than one address ("localhost": ::1 and 127.0.0.1), a receiver on one only:
+    at most the first datagram goes to the address where nobody listens }
+  Remote := TSocketAppender.Create('remote', 'localhost', Ntohs(Address.sin_port), True, TPatternLayout.Create('%m'));
+  Remote.Append(NewEvent(llInfo, 'one'));
+  Sleep(50);
+  Remote.Append(NewEvent(llInfo, 'two'));
+  Remote.Append(NewEvent(llInfo, 'three'));
+  Arrived := RecvString(Receiver, 2000) + RecvString(Receiver, 2000);
+  AssertTrue((Arrived = 'onetwo') or (Arrived = 'twothree'));
   Remote.Close();
   CloseSocket(Receiver);
 end;

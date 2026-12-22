@@ -222,7 +222,9 @@ inputs of Logstash, Vector and Fluent Bit read. It is log4j's `SocketAppender`.
   closed, so a collector that was restarted is noticed at the first event after it, which is
   the one lost; a cable that is pulled is noticed only when the system says so.
 - UDP: one datagram per event, at most 65507 bytes of text (a longer one is a failure); nobody
-  says whether it arrived.
+  says whether it arrived. A name with several addresses (`localhost` is often `::1` before
+  `127.0.0.1`): when the system reports that a datagram was refused, the event is sent again to
+  the next address, which is then the one used; the datagram before it is lost.
 - `Reopen` closes the connection: the next event opens a new one.
 
 No TLS yet, IPv4 and IPv6 as the system resolves the name. Not there: a syslog layout.
