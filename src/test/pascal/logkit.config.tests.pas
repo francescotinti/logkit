@@ -718,7 +718,7 @@ begin
   AssertEquals('2 no appender is called d', Problem(Console + 'rootLogger.appenderRef.x.ref = d'));
   AssertEquals('2 an appenderRef is written rootLogger.appenderRef.x.ref = name of the appender', Problem(Console + 'rootLogger.appenderRef.x = c'));
   AssertEquals('1 the appender c has no type', Problem('appender.c.layout.pattern = %m'));
-  AssertEquals('1 unknown appender type: Syslog', Problem('appender.c.type = Syslog'));
+  AssertEquals('1 unknown appender type: Kafka', Problem('appender.c.type = Kafka'));
   AssertEquals('2 the target is SYSTEM_ERR or SYSTEM_OUT', Problem(Console + 'appender.c.target = printer'));
   AssertEquals('2 unknown layout type: XmlLayout', Problem(Console + 'appender.c.layout.type = XmlLayout'));
   AssertEquals('2 pattern, position 3: unknown conversion %q', Problem(Console + 'appender.c.layout.pattern = %m %q'));

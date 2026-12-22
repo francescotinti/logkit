@@ -8,7 +8,8 @@ uses
   logkit.async.tests,
   logkit.mail.tests,
   logkit.gzip.tests,
-  logkit.socket.tests;
+  logkit.socket.tests,
+  logkit.syslog.tests;
 
 begin
   Halt(RunAll());

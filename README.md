@@ -74,7 +74,7 @@ reopens the files after another program has rotated them (`logrotate`), `CloseAl
 | `TRollingFileAppender` | a file that is put aside when it passes `MaxBytes`, when the day changes (`Daily`), or both; `MaxFiles` says how many of those put aside are kept |
 | `TMemoryAppender` | the last `MaxLines` lines in memory: for tests, or a page that shows the latest |
 | `TMailAppender` (unit `logkit.mail`) | a mail for an error, with the lines before it; repeated errors counted in one summary (below) |
-| `TSocketAppender` (unit `logkit.socket`) | each event to another machine, over TCP or UDP (below) |
+| `TSocketAppender` (unit `logkit.socket`) | each event to another machine, over TCP or UDP; with `TSyslogLayout`, to a syslog server (below) |
 | `TAsyncAppender` (unit `logkit.async`) | a queue and a thread of its own in front of other appenders: the program does not wait for the disk (below) |
 
 Every appender has a `Threshold`: events under it are not written by that appender (errors only
@@ -227,7 +227,34 @@ inputs of Logstash, Vector and Fluent Bit read. It is log4j's `SocketAppender`.
   the next address, which is then the one used; the datagram before it is lost.
 - `Reopen` closes the connection: the next event opens a new one.
 
-No TLS yet, IPv4 and IPv6 as the system resolves the name. Not there: a syslog layout.
+No TLS yet, IPv4 and IPv6 as the system resolves the name.
+
+### Syslog
+
+    Layout := TSyslogLayout.Create(True);        // True: RFC 5424; False: the old BSD format
+    Layout.AppName := 'shop';
+    Layout.NewLine := True;                      // over TCP: an end of line after each message
+    Far := TSocketAppender.Create('syslog', 'logs.example.com', 514, False, Layout);
+
+`TSyslogLayout` (unit `logkit.syslog`) composes syslog messages, for a socket appender that
+sends to rsyslog, syslog-ng or the collector of a cloud. It is log4j's `SyslogAppender`.
+
+    <134>1 2026-12-22T11:05:09.102+00:00 web1 shop 4242 - [mdc@32473 request="7f3a"] paid
+    <134>Dec 22 11:05:09 web1 shop[4242]: paid
+
+- The priority is `Facility` × 8 + the severity: `FATAL` 2, `ERROR` 3, `WARN` 4, `INFO` 6,
+  `DEBUG` and `TRACE` 7. `Facility` is `LOCAL0` (16) if not said; `LogSyslogFacility` gives
+  the number of a name.
+- `HostName` and `ProcessId` are filled in from the system; `AppName` is yours to say.
+- RFC 5424 carries the context of the event as structured data (`IncludeContext`, `ContextId`,
+  `EnterpriseNumber`: 32473, the number reserved for examples, unless you say yours). The BSD
+  format has no place for it, nor for the year and the milliseconds.
+- An exception follows the message (`paid EDbError: database is locked`). The logger's name is
+  not written. A message is always one line: control characters become spaces.
+- Over TCP messages are told apart by the end of line (`NewLine`); the length in front (the
+  other way of RFC 6587) is not there.
+
+Read back by a real rsyslog 8 (UDP and TCP, both formats, UTF-8 text, structured data).
 
 ## The pattern
 
@@ -308,6 +335,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `Memory` | `maxLines` |
 | `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
 | `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `SSL` is refused: no TLS yet |
+| `Syslog` | a `Socket` with the layout of syslog: `host`, `port`, `protocol` and the timeouts as above; `format` = `BSD` (default) or `RFC5424`; `facility` (`LOCAL0`); `appName`; `hostName` (the machine's); `newLine` (`true` over TCP, `false` over UDP); for RFC 5424 `includeMDC` (`true`), `mdcId` (`mdc`), `enterpriseNumber` (32473). No `layout.…` keys |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
@@ -349,7 +377,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (55 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (60 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.

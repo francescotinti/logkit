@@ -34,7 +34,9 @@
    triggerLevel, error if not said; bufferSize, how many lines before the error go with it;
    burstSummarizingSeconds, to count the errors that repeat instead of sending each;
    maxPerHour), Socket (host, port; protocol = TCP, the default, or UDP; connectTimeoutMillis,
-   writeTimeoutMillis, reconnectionDelayMillis). Layout types: PatternLayout (the
+   writeTimeoutMillis, reconnectionDelayMillis), Syslog (a Socket with the layout of syslog:
+   format = BSD, the default, or RFC5424; facility, LOCAL0 if not said; appName; hostName;
+   newLine; includeMDC, mdcId, enterpriseNumber for the context in RFC5424). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -51,7 +53,7 @@ interface
 
 uses
   SysUtils, StrUtils, Generics.Collections, IO.Files, logkit.event, logkit.layout, logkit.json, logkit.appender,
-  logkit.async, logkit.mail, logkit.socket, logkit.logger;
+  logkit.async, logkit.mail, logkit.socket, logkit.syslog, logkit.logger;
 
 type
   ELogConfig = class(Exception)
@@ -345,6 +347,16 @@ begin
     raise ELogConfig.CreateAt(Entries.LineOf(Key), 'not a number from ' + IntToStr(Lowest) + ': ' + Value);
 end;
 
+function NeedBoolean(Entries: TEntries; const Key: string): Boolean;
+var
+  Value: string;
+begin
+  Value := LowerCase(Trim(Entries.Take(Key)));
+  if (Value <> 'true') and (Value <> 'false') then
+    raise ELogConfig.CreateAt(Entries.LineOf(Key), 'true or false, not: ' + Value);
+  Result := Value = 'true';
+end;
+
 function BuildLayout(Entries: TEntries; const Prefix: string): TLogLayout;
 var
   Kind, Pattern: string;
@@ -385,7 +397,9 @@ var
   Memory: TMemoryAppender;
   Mail: TMailAppender;
   Remote: TSocketAppender;
-  Protocol: string;
+  Syslog: TSyslogLayout;
+  Protocol, Format: string;
+  Facility: Int;
   Bytes: Int64;
 begin
   Prefix := 'appender.' + Id + '.';
@@ -486,12 +500,23 @@ begin
     if Entries.Find(Prefix + 'maxPerHour') >= 0 then
       Mail.MaxPerHour := NeedNumber(Entries, Prefix + 'maxPerHour', 0);
   end
-  else if Kind = 'Socket' then
+  else if (Kind = 'Socket') or (Kind = 'Syslog') then
   begin
+    if Kind = 'Syslog' then
+    begin
+      if Entries.Children(Prefix + 'layout.').Count > 0 then
+        raise ELogConfig.CreateAt(Entries.LineOfPrefix(Prefix + 'layout.'),
+          'a Syslog appender has its layout: format, facility, appName, not layout.…');
+      Format := UpperCase(Trim(Entries.Take(Prefix + 'format')));
+      if (Format <> '') and (Format <> 'BSD') and (Format <> 'RFC5424') then
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'format'), 'the format is BSD or RFC5424');
+      Syslog := TSyslogLayout.Create(Format = 'RFC5424');
+      Layout := Syslog;
+    end;
     if Trim(Entries.Take(Prefix + 'host')) = '' then
-      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the Socket appender ' + Id + ' has no host');
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the ' + Kind + ' appender ' + Id + ' has no host');
     if Entries.Find(Prefix + 'port') < 0 then
-      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the Socket appender ' + Id + ' has no port');
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the ' + Kind + ' appender ' + Id + ' has no port');
     Protocol := UpperCase(Trim(Entries.Take(Prefix + 'protocol')));
     if (Protocol = 'SSL') or (Protocol = 'TLS') then
       raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'protocol'), 'the protocol is TCP or UDP: TLS is not there yet');
@@ -507,6 +532,29 @@ begin
       Remote.WriteTimeoutMs := NeedNumber(Entries, Prefix + 'writeTimeoutMillis', 1);
     if Entries.Find(Prefix + 'reconnectionDelayMillis') >= 0 then
       Remote.ReconnectDelayMs := NeedNumber(Entries, Prefix + 'reconnectionDelayMillis', 0);
+    if Kind = 'Syslog' then
+    begin
+      { over TCP a server tells the messages apart by the end of line; a datagram is a message }
+      Syslog.NewLine := not Remote.Udp;
+      if Entries.Find(Prefix + 'newLine') >= 0 then
+        Syslog.NewLine := NeedBoolean(Entries, Prefix + 'newLine');
+      if Entries.Find(Prefix + 'facility') >= 0 then
+      begin
+        if not LogSyslogFacility(Entries.Take(Prefix + 'facility'), Facility) then
+          raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'facility'), 'not a facility (LOCAL0 to LOCAL7, USER, DAEMON, AUTH…)');
+        Syslog.Facility := Facility;
+      end;
+      if Entries.Find(Prefix + 'appName') >= 0 then
+        Syslog.AppName := Trim(Entries.Take(Prefix + 'appName'));
+      if Entries.Find(Prefix + 'hostName') >= 0 then
+        Syslog.HostName := Trim(Entries.Take(Prefix + 'hostName'));
+      if Entries.Find(Prefix + 'includeMDC') >= 0 then
+        Syslog.IncludeContext := NeedBoolean(Entries, Prefix + 'includeMDC');
+      if Entries.Find(Prefix + 'mdcId') >= 0 then
+        Syslog.ContextId := Trim(Entries.Take(Prefix + 'mdcId'));
+      if Entries.Find(Prefix + 'enterpriseNumber') >= 0 then
+        Syslog.EnterpriseNumber := NeedNumber(Entries, Prefix + 'enterpriseNumber', 0);
+    end;
     Result := Remote;
   end
   else if Kind = 'Memory' then
