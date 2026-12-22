@@ -84,6 +84,32 @@ the one before. With `Daily` the file put aside takes the day of what it holds,
 (`shop.log.2026-12-21.2`); the oldest by time of last change are deleted. The day is the one of
 the place, or of `Offset` when `LocalTime` is false. Nothing is compressed.
 
+`UsePattern` (in a configuration, `filePattern`) says where the files put aside go and what they
+are called, as in log4j2:
+
+    Rolling.UsePattern('/var/log/shop/archive/%d{yyyy-MM}/shop.%d{yyyy-MM-dd}.%i.log');
+
+- `%d{format}` is the moment of the first line the file holds, made of `yyyy MM dd HH mm ss`
+  (`%d` alone is `%d{yyyy-MM-dd}`). It also says what a period is for `Daily`: with `HH` in it
+  the file is put aside every hour, with only `yyyy-MM` every month.
+- `%i` is a number from 1; the highest is the newest of its period, also after the oldest were
+  deleted and after a restart. Without `%i` a second file of the same period takes a number at
+  the end (`shop.2026-12-21.log.2`).
+- Folders that are missing are created; a folder can carry a date, not the number.
+- `MaxFiles` deletes only files of the folder where the last one went whose whole name is one
+  the pattern can give: the fixed text where it is, digits where the date and the number go.
+  Any other file is left alone, so the folder can be shared; for the same reason the name must
+  have some fixed text at its start or at its end. With a date in the folder (one folder a
+  month) `MaxFiles` counts inside each folder.
+- A file that cannot be put aside (the folder cannot be made, no room) is counted in
+  `RollFailures` and writing goes on in the same file: no line is lost for that. By size, it is
+  tried again when as much again has been written.
+- A pattern ending in `.gz` or `.zip` is refused: compression is not there yet.
+
+The idea of an archive folder is the one of `EnhancedDailyRollingFileAppender` in
+[openutils-log4j](https://github.com/openmindlab/openutils-log4j) (Apache-2.0); nothing of its
+code is here.
+
 ## The pattern
 
 | | |
@@ -159,7 +185,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 |---|---|
 | `Console` | `target` = `SYSTEM_ERR` (default) or `SYSTEM_OUT` |
 | `File` | `fileName` |
-| `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day; `strategy.max` |
+| `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`) |
 | `Memory` | `maxLines` |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
@@ -179,7 +205,8 @@ stay valid. Nothing is applied unless everything is right: an unknown key, a lev
 exist, a file that cannot be opened are an `ELogConfig` with the line (`Line`, `Problem`), and
 what was in force stays. A wrong file is reported once by `ReloadIfChanged`, not at every call.
 
-Not from log4j2: `filePattern`, compression, intervals other than a day, filters other than the
+Not from log4j2: compression, intervals other than 1, `%d` letters other than those above,
+`fileIndex`, `Delete` actions (there is `strategy.max`), filters other than the
 threshold, asynchronous appenders, `monitorInterval` (the program calls `ReloadIfChanged` when
 it wants).
 
@@ -200,12 +227,13 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (27 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (32 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.
 
 Tested with eight threads logging at once into a rolling file (every line arrives whole, once).
-Not tested: two programs writing the same rolling file (each would put it aside on its own: give
+Tested with other files in the folder of the files put aside: none is deleted.
+Not tested: a pattern on another disk than the file (the move becomes a copy), two programs writing the same rolling file (each would put it aside on its own: give
 each program its file), a disk that fills up, a day that changes while the program runs for real
 (the tests give the events their moment).

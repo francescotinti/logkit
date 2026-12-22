@@ -78,23 +78,55 @@ type
     property FileName: string read FFileName;
   end;
 
-  { A file that is put aside when it grows beyond MaxBytes, when the day changes (Daily), or
+  (* A file that is put aside when it grows beyond MaxBytes, when the period changes (Daily), or
     both; MaxFiles says how many of those put aside are kept (0: all).
 
-    By size only, the names are those of logrotate: site.log.1 is the newest, site.log.2 the one
-    before, and so on. With Daily the file put aside takes the day of what it holds,
-    site.log.2026-12-21, and a number after it when there is more than one for that day
-    (site.log.2026-12-21.2 is newer than site.log.2026-12-21); the oldest, by time of last
-    change, are deleted. The day is the one of the place, or of Offset if LocalTime is false.
-    A file found at the start with something in it counts for the day it was last written. }
+    Without a pattern the period is the day and the names are these. By size only, those of
+    logrotate: site.log.1 is the newest, site.log.2 the one before, and so on. With Daily the
+    file put aside takes the day of what it holds, site.log.2026-12-21, and a number after it
+    when there is more than one for that day (site.log.2026-12-21.2 is newer than
+    site.log.2026-12-21).
+
+    UsePattern says where the files put aside go and what they are called, as log4j2's
+    filePattern does: 'archive/site.%d{yyyy-MM-dd}.%i.log'. %d{format} is the moment of what
+    the file holds (yyyy MM dd HH mm ss; %d alone is %d{yyyy-MM-dd}) and also says what a
+    period is: with HH in it the file is put aside every hour, with only yyyy-MM every month.
+    %i is a number from 1, the highest being the newest of that period (once only, and in the
+    name, not in a folder); without %i a second file of the same period takes a number at the
+    end. The name wants some fixed text at its start or at its end, so that the files put
+    aside can be told from others in the same folder. Folders that are missing are created.
+    A relative pattern is relative to the working directory, like the file name.
+
+    The oldest files beyond MaxFiles, by time of last change, are deleted: only those in the
+    folder where the last one went whose whole name is one the pattern can give (the fixed
+    text where it is, digits where the date and the number go); any other file is left alone.
+    In the date of a pattern only yyyy MM dd HH mm ss mean something. The moments are in the
+    time of the place, or of Offset if LocalTime is false. A file found at the start with
+    something in it counts for the period it was last written in. If a file cannot be put
+    aside (RollFailures) writing goes on in the same file: no line is lost for that. *)
   TRollingFileAppender = class(TFileAppender)
   private
     FSize: Int64;
+    { after a file could not be put aside: no new attempt by size before this many bytes }
+    FHold: Int64;
     FDay: string;
-    function DayOf(Moment: TInstant): string;
+    { the moment of the first line of the file being written }
+    FMoment: TInstant;
+    FFilePattern: string;
+    { the pattern in pieces: 0 a literal, 1 a date format, 2 the number }
+    FPieceKinds: TList<Int>;
+    FPieceTexts: TList<String>;
+    FHasDate, FHasIndex: Boolean;
+    { the shape of the names of the files put aside, for MaxFiles: the fixed bytes as they
+      are, byte 1 where a digit goes, byte 2 where the number of %i goes }
+    FNameShape: string;
+    function ZoneOffset: TTimeZoneOffset;
+    function PeriodOf(Moment: TInstant): string;
+    function Expand(Moment: TInstant; Number: Int): string;
     procedure Roll;
     procedure Shift;
-    procedure Prune;
+    procedure Prune(const Folder, Shape: string; NumberAtTheEnd: Boolean);
+    procedure PutAside;
   protected
     procedure Prepare(Event: TLogEvent; const Text: string); override;
     function Write(const Text: string): Boolean; override;
@@ -106,8 +138,13 @@ type
     LocalTime: Boolean;
     Offset: TTimeZoneOffset;
     constructor Create(const AName, AFileName: string; ALayout: TLogLayout);
-    { How many times the file was put aside. }
+    { An ELogPattern if the pattern cannot be read, has neither %d nor %i, or asks for
+      compression (.gz, .zip: not there yet). '' goes back to the names without a pattern. }
+    procedure UsePattern(const Pattern: string);
+    property FilePattern: string read FFilePattern;
+    { How many times the file was put aside, and how many times it could not be. }
     Rolls: Int;
+    RollFailures: Int;
   end;
 
   { The last events in memory, as their text: for tests, and for a page that shows the latest
@@ -323,16 +360,277 @@ begin
   LocalTime := True;
   Offset.TotalSeconds := 0;
   Rolls := 0;
+  RollFailures := 0;
   FDay := '';
   FSize := -1;
+  FHold := 0;
+  FFilePattern := '';
+  FPieceKinds := TList<Int>.Create();
+  FPieceTexts := TList<String>.Create();
+  FHasDate := False;
+  FHasIndex := False;
+  FNameShape := '';
 end;
 
-function TRollingFileAppender.DayOf(Moment: TInstant): string;
+function AllDigits(const Text: string): Boolean;
+var
+  Index: Int;
+begin
+  Result := Text <> '';
+  for Index := 0 to Length(Text) - 1 do
+    if (Text[Index] < 48) or (Text[Index] > 57) then
+      Exit(False);
+end;
+
+{ The shape of a date written with Format: byte 1 for every digit, the rest as it is. ''
+  if a letter of the dates is there in a way a file name cannot use (a year of two digits,
+  the milliseconds, the offset). }
+function DateShape(const Format: string): string;
+var
+  Position, Code, Run, Wanted: Int;
+begin
+  Result := '';
+  Position := 0;
+  while Position < Length(Format) do
+  begin
+    Code := Format[Position];
+    if (Code = 121) or (Code = 77) or (Code = 100) or (Code = 72) or (Code = 109) or (Code = 115) then
+    begin
+      Wanted := 2;
+      if Code = 121 then
+        Wanted := 4;
+      Run := 1;
+      while (Position + Run < Length(Format)) and (Format[Position + Run] = Code) do
+        Run := Run + 1;
+      if Run <> Wanted then
+        Exit('');
+      for Run := 1 to Wanted do
+        Result := Result + #1;
+      Position := Position + Wanted;
+    end
+    else if (Code = 83) or (Code = 88) then
+      Exit('')
+    else
+    begin
+      Result := Result + Copy(Format, Position, 1);
+      Position := Position + 1;
+    end;
+  end;
+end;
+
+{ True if Name is made as Shape says: byte 1 a digit, byte 2 a number, the rest equal. }
+function FitsShape(const Name, Shape: string): Boolean;
+var
+  Mark, Index, TailLength: Int;
+  function Same(NameAt, ShapeAt, Count: Int): Boolean;
+  var
+    Step: Int;
+  begin
+    Result := True;
+    for Step := 0 to Count - 1 do
+      if Shape[ShapeAt + Step] = 1 then
+      begin
+        if (Name[NameAt + Step] < 48) or (Name[NameAt + Step] > 57) then
+          Exit(False);
+      end
+      else if Shape[ShapeAt + Step] <> Name[NameAt + Step] then
+        Exit(False);
+  end;
+begin
+  Mark := -1;
+  for Index := 0 to Length(Shape) - 1 do
+    if Shape[Index] = 2 then
+      Mark := Index;
+  if Mark < 0 then
+    Exit((Length(Name) = Length(Shape)) and Same(0, 0, Length(Shape)));
+  TailLength := Length(Shape) - Mark - 1;
+  if Length(Name) < Length(Shape) then
+    Exit(False);
+  Result := Same(0, 0, Mark) and Same(Length(Name) - TailLength, Mark + 1, TailLength)
+    and AllDigits(Copy(Name, Mark, Length(Name) - TailLength - Mark));
+end;
+
+procedure TRollingFileAppender.UsePattern(const Pattern: string);
+var
+  Kinds: TList<Int>;
+  Texts: TList<String>;
+  Literal: TStringBuilder;
+  Position, Closing, Index, Slash, LastSlashPiece: Int;
+  Format, Lower, Tail, NamePrefix, NameSuffix, NameShape: string;
+  HasDate, HasIndex: Boolean;
+begin
+  Kinds := TList<Int>.Create();
+  Texts := TList<String>.Create();
+  HasDate := False;
+  HasIndex := False;
+  Literal := TStringBuilder.Create();
+  Position := 0;
+  while Position < Length(Pattern) do
+  begin
+    if Pattern[Position] <> 37 then
+    begin
+      if Pattern[Position] < 32 then
+        raise ELogPattern.CreateAt('a control character', Position);
+      Literal.AppendByte(Pattern[Position]);
+      Position := Position + 1;
+      Continue;
+    end;
+    if Position + 1 >= Length(Pattern) then
+      raise ELogPattern.CreateAt('a % at the end', Position);
+    if Pattern[Position + 1] = 37 then
+    begin
+      Literal.AppendByte(37);
+      Position := Position + 2;
+      Continue;
+    end;
+    if Literal.Length > 0 then
+    begin
+      Kinds.Add(0);
+      Texts.Add(Literal.ToString());
+      Literal := TStringBuilder.Create();
+    end;
+    if Pattern[Position + 1] = 105 then
+    begin
+      if HasIndex then
+        raise ELogPattern.CreateAt('%i can be there once only', Position);
+      Kinds.Add(2);
+      Texts.Add('');
+      HasIndex := True;
+      Position := Position + 2;
+    end
+    else if Pattern[Position + 1] = 100 then
+    begin
+      Format := 'yyyy-MM-dd';
+      Closing := Position + 2;
+      if (Closing < Length(Pattern)) and (Pattern[Closing] = 123) then
+      begin
+        while (Closing < Length(Pattern)) and (Pattern[Closing] <> 125) do
+          Closing := Closing + 1;
+        if Closing >= Length(Pattern) then
+          raise ELogPattern.CreateAt('a %d{ that is not closed', Position);
+        Format := Copy(Pattern, Position + 3, Closing - Position - 3);
+        Closing := Closing + 1;
+      end;
+      if Format = '' then
+        raise ELogPattern.CreateAt('an empty date format', Position);
+      for Index := 0 to Length(Format) - 1 do
+        if (Format[Index] = 47) or (Format[Index] < 33) then
+          raise ELogPattern.CreateAt('a date format in a file name cannot hold a slash or a space: put the slash outside the braces', Position);
+      if DateShape(Format) = '' then
+        raise ELogPattern.CreateAt('the date of a file pattern is made of yyyy MM dd HH mm ss', Position);
+      Kinds.Add(1);
+      Texts.Add(Format);
+      HasDate := True;
+      Position := Closing;
+    end
+    else
+      raise ELogPattern.CreateAt('in a file pattern only %d{format}, %i and %% mean something', Position);
+  end;
+  if Literal.Length > 0 then
+  begin
+    Kinds.Add(0);
+    Texts.Add(Literal.ToString());
+  end;
+  if Pattern <> '' then
+  begin
+    if not HasDate and not HasIndex then
+      raise ELogPattern.CreateAt('a file pattern needs %d{format}, %i or both', 0);
+    Lower := LowerCase(Pattern);
+    if EndsStr('.gz', Lower) or EndsStr('.zip', Lower) or EndsStr('.bz2', Lower) or EndsStr('.xz', Lower) then
+      raise ELogPattern.CreateAt('compression of the files put aside is not there yet: take the ending away', Length(Pattern) - 1);
+  end;
+  { the shape of the name: what follows the last slash }
+  NameShape := '';
+  NamePrefix := '';
+  NameSuffix := '';
+  LastSlashPiece := -1;
+  for Index := 0 to Kinds.Count - 1 do
+    if (Kinds[Index] = 0) and (Pos('/', Texts[Index]) >= 0) then
+      LastSlashPiece := Index;
+  for Index := 0 to LastSlashPiece - 1 do
+    if Kinds[Index] = 2 then
+      raise ELogPattern.CreateAt('%i goes in the name of the file, not in a folder', 0);
+  if LastSlashPiece >= 0 then
+  begin
+    Tail := Texts[LastSlashPiece];
+    Slash := Length(Tail) - 1;
+    while Tail[Slash] <> 47 do
+      Slash := Slash - 1;
+    NamePrefix := Copy(Tail, Slash + 1, Length(Tail) - Slash - 1);
+    NameShape := NamePrefix;
+  end
+  else if (Kinds.Count > 0) and (Kinds[0] = 0) then
+    NamePrefix := Texts[0];
+  for Index := LastSlashPiece + 1 to Kinds.Count - 1 do
+    if Kinds[Index] = 0 then
+      NameShape := NameShape + Texts[Index]
+    else if Kinds[Index] = 1 then
+      NameShape := NameShape + DateShape(Texts[Index])
+    else
+      NameShape := NameShape + #2;
+  if (Kinds.Count > 0) and (Kinds[Kinds.Count - 1] = 0) and (Kinds.Count - 1 > LastSlashPiece) then
+    NameSuffix := Texts[Kinds.Count - 1];
+  if Pattern <> '' then
+  begin
+    if LastSlashPiece = Kinds.Count - 1 then
+      raise ELogPattern.CreateAt('the name of the file, after the last slash, needs %d{format} or %i', Length(Pattern) - 1);
+    if (NamePrefix = '') and (NameSuffix = '') then
+      raise ELogPattern.CreateAt('the name of the file wants some fixed text at its start or at its end', Length(Pattern) - 1);
+  end;
+  FLock.Lock();
+  try
+    FFilePattern := Pattern;
+    FNameShape := NameShape;
+    FPieceKinds := Kinds;
+    FPieceTexts := Texts;
+    FHasDate := HasDate;
+    FHasIndex := HasIndex;
+    { the period may be another one now: look again at what the file holds }
+    FSize := -1;
+  finally
+    FLock.Unlock();
+  end;
+end;
+
+function TRollingFileAppender.ZoneOffset: TTimeZoneOffset;
 begin
   if LocalTime then
-    Result := LogFormatMoment('yyyy-MM-dd', Moment, SystemOffset())
+    Result := SystemOffset()
   else
-    Result := LogFormatMoment('yyyy-MM-dd', Moment, Offset);
+    Result := Offset;
+end;
+
+{ What changes when a period ends: the day, or the dates of the pattern. }
+function TRollingFileAppender.PeriodOf(Moment: TInstant): string;
+var
+  Index: Int;
+  Zone: TTimeZoneOffset;
+begin
+  Zone := ZoneOffset();
+  if not FHasDate then
+    Exit(LogFormatMoment('yyyy-MM-dd', Moment, Zone));
+  Result := '';
+  for Index := 0 to FPieceKinds.Count - 1 do
+    if FPieceKinds[Index] = 1 then
+      Result := Result + LogFormatMoment(FPieceTexts[Index], Moment, Zone) + '|';
+end;
+
+function TRollingFileAppender.Expand(Moment: TInstant; Number: Int): string;
+var
+  Builder: TStringBuilder;
+  Index: Int;
+  Zone: TTimeZoneOffset;
+begin
+  Zone := ZoneOffset();
+  Builder := TStringBuilder.Create();
+  for Index := 0 to FPieceKinds.Count - 1 do
+    if FPieceKinds[Index] = 0 then
+      Builder.Append(FPieceTexts[Index])
+    else if FPieceKinds[Index] = 1 then
+      Builder.Append(LogFormatMoment(FPieceTexts[Index], Moment, Zone))
+    else
+      Builder.Append(IntToStr(Number));
+  Result := Builder.ToString();
 end;
 
 procedure TRollingFileAppender.DoReopen;
@@ -369,43 +667,60 @@ begin
   MovePath(FFileName, FFileName + '.1', True);
 end;
 
-{ Of the files put aside (site.log.something), the oldest beyond MaxFiles are deleted. }
-procedure TRollingFileAppender.Prune;
+{ The folder of a path and its name; '.' when there is no slash. }
+procedure SplitPath(const Path: string; out Folder, Name: string);
 var
-  Folder, Prefix: string;
-  Entries: TList<TDirEntry>;
-  Names: TList<String>;
-  Times: TList<Int64>;
-  Index, Oldest, Slash: Int;
+  Index, Slash: Int;
 begin
-  if MaxFiles <= 0 then
-    Exit;
   Slash := -1;
-  for Index := 0 to Length(FFileName) - 1 do
-    if FFileName[Index] = 47 then
+  for Index := 0 to Length(Path) - 1 do
+    if Path[Index] = 47 then
       Slash := Index;
   if Slash < 0 then
   begin
     Folder := '.';
-    Prefix := FFileName + '.';
+    Name := Path;
   end
   else
   begin
-    Folder := Copy(FFileName, 0, Slash);
+    Folder := Copy(Path, 0, Slash);
     if Folder = '' then
       Folder := '/';
-    Prefix := Copy(FFileName, Slash + 1, Length(FFileName) - Slash - 1) + '.';
+    Name := Copy(Path, Slash + 1, Length(Path) - Slash - 1);
   end;
+end;
+
+{ Of the files of Folder whose whole name fits Shape (with NumberAtTheEnd also followed by
+  '.7'), the oldest beyond MaxFiles are deleted. The file being written is never one of them. }
+procedure TRollingFileAppender.Prune(const Folder, Shape: string; NumberAtTheEnd: Boolean);
+var
+  OwnFolder, OwnName, Name: string;
+  Entries: TList<TDirEntry>;
+  Names: TList<String>;
+  Times: TList<Int64>;
+  Index, Oldest: Int;
+  Mine: Boolean;
+begin
+  if (MaxFiles <= 0) or (Shape = '') then
+    Exit;
+  SplitPath(FFileName, OwnFolder, OwnName);
   Entries := ListDirectory(Folder);
   Names := TList<String>.Create();
   Times := TList<Int64>.Create();
   for Index := 0 to Entries.Count - 1 do
-    if (Entries[Index].Kind = fkFile) and (Copy(Entries[Index].Name, 0, Length(Prefix)) = Prefix)
-      and (Length(Entries[Index].Name) > Length(Prefix)) then
+  begin
+    Name := Entries[Index].Name;
+    if (Entries[Index].Kind <> fkFile) or ((Name = OwnName) and (Folder = OwnFolder)) then
+      Continue;
+    Mine := FitsShape(Name, Shape);
+    if not Mine and NumberAtTheEnd then
+      Mine := FitsShape(Name, Shape + '.' + #2);
+    if Mine then
     begin
-      Names.Add(Entries[Index].Name);
+      Names.Add(Name);
       Times.Add(Entries[Index].ModifiedMillis);
     end;
+  end;
   while Names.Count > MaxFiles do
   begin
     Oldest := 0;
@@ -421,32 +736,124 @@ begin
   end;
 end;
 
-procedure TRollingFileAppender.Roll;
+{ The highest number among the files of Folder called Before, a number, After; 0 if none. }
+function HighestNumber(const Folder, Before, After: string): Int;
 var
-  Target: string;
-  Number: Int;
+  Entries: TList<TDirEntry>;
+  Index: Int;
+  Name, Middle: string;
+begin
+  Result := 0;
+  if GetFileKind(Folder) <> fkDirectory then
+    Exit;
+  Entries := ListDirectory(Folder);
+  for Index := 0 to Entries.Count - 1 do
+  begin
+    Name := Entries[Index].Name;
+    if (Length(Name) > Length(Before) + Length(After)) and (Copy(Name, 0, Length(Before)) = Before)
+      and EndsStr(After, Name) then
+    begin
+      Middle := Copy(Name, Length(Before), Length(Name) - Length(Before) - Length(After));
+      if AllDigits(Middle) and (Length(Middle) < 10) and (StrToInt(Middle) > Result) then
+        Result := StrToInt(Middle);
+    end;
+  end;
+end;
+
+{ Where a file called Base goes when others of its period are already there: Base, then
+  Base.2, Base.3…, always one more than the highest, so that the highest is the newest even
+  after the oldest were deleted. }
+function NumberedAtTheEnd(const Base: string): string;
+var
+  Folder, Name: string;
+  Highest: Int;
+begin
+  SplitPath(Base, Folder, Name);
+  Highest := HighestNumber(Folder, Name + '.', '');
+  if (Highest = 0) and (GetFileKind(Base) = fkNone) then
+    Exit(Base);
+  if Highest < 1 then
+    Highest := 1;
+  Result := Base + '.' + IntToStr(Highest + 1);
+end;
+
+{ The file goes where the pattern, or the names without a pattern, say. }
+procedure TRollingFileAppender.PutAside;
+var
+  Target, Folder, Name, Before, After, Piece: string;
+  Index: Int;
+  Seen: Boolean;
+  Zone: TTimeZoneOffset;
+begin
+  if FFilePattern <> '' then
+  begin
+    if FHasIndex then
+    begin
+      { what the name has before and after its number }
+      Zone := ZoneOffset();
+      Before := '';
+      After := '';
+      Seen := False;
+      for Index := 0 to FPieceKinds.Count - 1 do
+        if FPieceKinds[Index] = 2 then
+          Seen := True
+        else
+        begin
+          if FPieceKinds[Index] = 0 then
+            Piece := FPieceTexts[Index]
+          else
+            Piece := LogFormatMoment(FPieceTexts[Index], FMoment, Zone);
+          if Seen then
+            After := After + Piece
+          else
+            Before := Before + Piece;
+        end;
+      SplitPath(Before, Folder, Name);
+      Target := Expand(FMoment, HighestNumber(Folder, Name, After) + 1);
+    end
+    else
+      Target := NumberedAtTheEnd(Expand(FMoment, 0));
+    SplitPath(Target, Folder, Name);
+    if GetFileKind(Folder) = fkNone then
+      ForceDirectories(Folder);
+    MovePath(FFileName, Target, False);
+    Prune(Folder, FNameShape, not FHasIndex);
+  end
+  else if Daily then
+  begin
+    MovePath(FFileName, NumberedAtTheEnd(FFileName + '.' + FDay), False);
+    SplitPath(FFileName, Folder, Name);
+    Prune(Folder, Name + '.' + DateShape('yyyy-MM-dd'), True);
+  end
+  else
+    Shift();
+end;
+
+procedure TRollingFileAppender.Roll;
 begin
   DoClose();
   if GetFileKind(FFileName) = fkFile then
-  begin
-    if Daily then
-    begin
-      Target := FFileName + '.' + FDay;
-      Number := 1;
-      while GetFileKind(Target) <> fkNone do
+    try
+      PutAside();
+      Rolls := Rolls + 1;
+      FHold := 0;
+    except
+      on E: Exception do
       begin
-        Number := Number + 1;
-        Target := FFileName + '.' + FDay + '.' + IntToStr(Number);
+        { the folder cannot be made, the place is full: the lines stay in the file, and by
+          size it is tried again only when as much again has been written }
+        RollFailures := RollFailures + 1;
+        FHold := -1;
       end;
-      MovePath(FFileName, Target, False);
-      Prune();
     end
-    else
-      Shift();
-  end;
-  Rolls := Rolls + 1;
-  FSize := 0;
+  else
+    Rolls := Rolls + 1;
   FHandle := _FdOpenAppend(Pointer(FFileName));
+  FSize := 0;
+  if GetFileKind(FFileName) = fkFile then
+    FSize := FileSize(FFileName);
+  if FHold < 0 then
+    FHold := FSize + MaxBytes;
 end;
 
 procedure TRollingFileAppender.Prepare(Event: TLogEvent; const Text: string);
@@ -455,24 +862,30 @@ var
 begin
   if FSize < 0 then
   begin
-    { the first event, or after a Reopen: what is there, and of which day }
+    { the first event, or after a Reopen: what is there, and of which period }
     FSize := 0;
     FDay := '';
     if GetFileKind(FFileName) = fkFile then
     begin
       FSize := FileSize(FFileName);
       if FSize > 0 then
-        FDay := DayOf(MakeInstantUnixMillis(GetModifiedMillis(FFileName)));
+      begin
+        FMoment := MakeInstantUnixMillis(GetModifiedMillis(FFileName));
+        FDay := PeriodOf(FMoment);
+      end;
     end;
   end;
-  Today := DayOf(Event.Moment);
+  Today := PeriodOf(Event.Moment);
   if FDay = '' then
     FDay := Today;
   if Daily and (Today <> FDay) and (FSize > 0) then
     Roll()
-  else if (MaxBytes > 0) and (FSize > 0) and (FSize + Length(Text) > MaxBytes) then
+  else if (MaxBytes > 0) and (FSize > 0) and (FSize + Length(Text) > MaxBytes)
+    and (FSize + Length(Text) > FHold) then
     Roll();
   FDay := Today;
+  if FSize = 0 then
+    FMoment := Event.Moment;
 end;
 
 constructor TMemoryAppender.Create(const AName: string; ALayout: TLogLayout);

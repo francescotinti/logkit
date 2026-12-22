@@ -17,12 +17,18 @@ type
     procedure Save(const Name, Text: string);
     function Problem(const Text: string): string;
     function AppenderNames(Logger: TLogger): string;
+    function PatternProblem(const Pattern: string): string;
   protected
     procedure SetUp; override;
     procedure TearDown; override;
   published
     procedure TestRollingBySize;
     procedure TestRollingByDay;
+    procedure TestFilePattern;
+    procedure TestFilePatternByHour;
+    procedure TestOtherFilesAreLeftAlone;
+    procedure TestAFileThatCannotBePutAside;
+    procedure TestFilePatternErrors;
     procedure TestJsonLayout;
     procedure TestContext;
     procedure TestSizes;
@@ -182,6 +188,241 @@ begin
   AssertFalse(Exists('site.log.2026-12-23'));
   AssertTrue(Exists('site.log.2026-12-24'));
   AssertTrue(Exists('site.log.2026-12-24.2'));
+end;
+
+function TLogkitConfigTests.PatternProblem(const Pattern: string): string;
+var
+  Appender: TRollingFileAppender;
+begin
+  Appender := TRollingFileAppender.Create('problem', FFolder + '/problem.log', TPatternLayout.Create('%m%n'));
+  Result := 'accepted';
+  try
+    Appender.UsePattern(Pattern);
+  except
+    on E: ELogPattern do
+      Result := E.Message;
+  end;
+  Appender.Close();
+end;
+
+(* The files put aside go to another folder, with the day and a number in the name. *)
+procedure TLogkitConfigTests.TestFilePattern;
+var
+  Appender: TRollingFileAppender;
+  HalfDay: Int64;
+begin
+  HalfDay := 12 * 3600;
+  Appender := TRollingFileAppender.Create('pattern', FFolder + '/site.log', TPatternLayout.Create('%m%n'));
+  Appender.UsePattern(FFolder + '/archive/site.%d{yyyy-MM-dd}.%i.log');
+  Appender.Daily := True;
+  Appender.MaxBytes := 20;
+  Appender.LocalTime := False;
+  Appender.Offset := MakeOffset(1, 0);
+  Appender.Append(NewEvent('tuesday1', 0));
+  Appender.Append(NewEvent('tuesday2', 60));
+  Appender.Append(NewEvent('tuesday3', 120));
+  { the folder was not there }
+  AssertEquals('tuesday1|tuesday2|', Content('archive/site.2026-12-22.1.log'));
+  Appender.Append(NewEvent('tuesday4', 180));
+  Appender.Append(NewEvent('wednesd1', HalfDay));
+  AssertEquals('tuesday3|tuesday4|', Content('archive/site.2026-12-22.2.log'));
+  Appender.Append(NewEvent('thursda1', 3 * HalfDay));
+  AssertEquals('wednesd1|', Content('archive/site.2026-12-23.1.log'));
+  AssertEquals('thursda1|', Content('site.log'));
+  AssertEquals(3, Appender.Rolls);
+  AssertEquals(0, Appender.RollFailures);
+  { the two most recent are kept; after that the number goes on from the highest left }
+  Appender.MaxFiles := 2;
+  Appender.Append(NewEvent('thursda2', 3 * HalfDay));
+  Appender.Append(NewEvent('thursda3', 3 * HalfDay));
+  AssertEquals('thursda1|thursda2|', Content('archive/site.2026-12-24.1.log'));
+  AssertFalse(Exists('archive/site.2026-12-22.1.log'));
+  AssertFalse(Exists('archive/site.2026-12-22.2.log'));
+  AssertTrue(Exists('archive/site.2026-12-23.1.log'));
+  Appender.Append(NewEvent('thursda4', 3 * HalfDay));
+  Appender.Append(NewEvent('thursda5', 3 * HalfDay));
+  AssertEquals('thursda3|thursda4|', Content('archive/site.2026-12-24.2.log'));
+  Appender.Append(NewEvent('thursda6', 3 * HalfDay));
+  Appender.Append(NewEvent('thursda7', 3 * HalfDay));
+  AssertEquals('thursda5|thursda6|', Content('archive/site.2026-12-24.3.log'));
+  AssertFalse(Exists('archive/site.2026-12-24.1.log'));
+  AssertTrue(Exists('archive/site.2026-12-24.2.log'));
+  Appender.Close();
+  { another program later: the number goes on from what is in the folder }
+  Appender := TRollingFileAppender.Create('later', FFolder + '/site.log', TPatternLayout.Create('%m%n'));
+  Appender.UsePattern(FFolder + '/archive/site.%d{yyyy-MM-dd}.%i.log');
+  Appender.MaxBytes := 20;
+  Appender.LocalTime := False;
+  Appender.Offset := MakeOffset(1, 0);
+  AssertEquals(FFolder + '/archive/site.%d{yyyy-MM-dd}.%i.log', Appender.FilePattern);
+  Appender.Close();
+end;
+
+(* The date of the pattern says what a period is; a folder can carry a date too; without %i
+   the second file of a period takes a number at the end. *)
+procedure TLogkitConfigTests.TestFilePatternByHour;
+var
+  Appender: TRollingFileAppender;
+begin
+  Appender := TRollingFileAppender.Create('hours', FFolder + '/site.log', TPatternLayout.Create('%m%n'));
+  Appender.UsePattern(FFolder + '/old/%d{yyyy-MM}/site-%d{dd-HH}.log');
+  Appender.Daily := True;
+  Appender.LocalTime := False;
+  Appender.Offset := MakeOffset(0, 0);
+  Appender.Append(NewEvent('a', 0));
+  Appender.Append(NewEvent('b', 600));
+  AssertEquals(0, Appender.Rolls);
+  { 12:05: another hour }
+  Appender.Append(NewEvent('c', 3600));
+  AssertEquals('a|b|', Content('old/2026-12/site-22-11.log'));
+  Appender.MaxBytes := 4;
+  Appender.Append(NewEvent('d', 3600));
+  Appender.Append(NewEvent('e', 3600));
+  AssertEquals('c|d|', Content('old/2026-12/site-22-12.log'));
+  Appender.Append(NewEvent('f', 3600));
+  Appender.Append(NewEvent('g', 3600));
+  AssertEquals('e|f|', Content('old/2026-12/site-22-12.log.2'));
+  Appender.Append(NewEvent('h', 3600));
+  Appender.Append(NewEvent('i', 3600));
+  AssertEquals('g|h|', Content('old/2026-12/site-22-12.log.3'));
+  { ten days and some hours later: another month, another folder }
+  Appender.Append(NewEvent('j', 11 * 24 * 3600));
+  AssertEquals('i|', Content('old/2026-12/site-22-12.log.4'));
+  Appender.Append(NewEvent('k', 11 * 24 * 3600 + 3600));
+  AssertEquals('j|', Content('old/2027-01/site-02-11.log'));
+  AssertEquals('k|', Content('site.log'));
+  AssertEquals(6, Appender.Rolls);
+  Appender.Close();
+end;
+
+(* Keeping the last ones never deletes a file that is not a log put aside, even when the name
+   of the pattern begins with the date and the folder is shared with other things. *)
+procedure TLogkitConfigTests.TestOtherFilesAreLeftAlone;
+var
+  Appender: TRollingFileAppender;
+  Day: Int64;
+  Round: Int;
+begin
+  Day := 24 * 3600;
+  ForceDirectories(FFolder + '/shared');
+  Save('shared/notes.txt', 'mine');
+  Save('shared/report.log', 'mine');
+  Save('shared/2026.log', 'mine');
+  Save('shared/2026-12-xx.log', 'mine');
+  Save('shared/2026-12-22.log.old', 'mine');
+  Save('shared/2026-12-22.log.2b', 'mine');
+  Save('shared/x2026-12-22.log', 'mine');
+  Appender := TRollingFileAppender.Create('dated', FFolder + '/shared/site.log', TPatternLayout.Create('%m%n'));
+  Appender.UsePattern(FFolder + '/shared/%d{yyyy-MM-dd}.log');
+  Appender.Daily := True;
+  Appender.MaxFiles := 2;
+  Appender.LocalTime := False;
+  Appender.Offset := MakeOffset(0, 0);
+  for Round := 0 to 5 do
+    Appender.Append(NewEvent('day' + IntToStr(Round), Round * Day));
+  AssertEquals(5, Appender.Rolls);
+  AssertFalse(Exists('shared/2026-12-22.log'));
+  AssertFalse(Exists('shared/2026-12-24.log'));
+  AssertEquals('day3|', Content('shared/2026-12-25.log'));
+  AssertEquals('day4|', Content('shared/2026-12-26.log'));
+  AssertEquals('day5|', Content('shared/site.log'));
+  AssertEquals('mine', Content('shared/notes.txt'));
+  AssertEquals('mine', Content('shared/report.log'));
+  AssertEquals('mine', Content('shared/2026.log'));
+  AssertEquals('mine', Content('shared/2026-12-xx.log'));
+  AssertEquals('mine', Content('shared/2026-12-22.log.old'));
+  AssertEquals('mine', Content('shared/2026-12-22.log.2b'));
+  AssertEquals('mine', Content('shared/x2026-12-22.log'));
+  Appender.Close();
+  { the same with a number in the name, and with the names without a pattern }
+  Save('shared/app.1.log.txt', 'mine');
+  Save('shared/app.one.log', 'mine');
+  Save('shared/app.log.backup', 'mine');
+  Save('shared/app.log.2026-12-22.tar', 'mine');
+  Appender := TRollingFileAppender.Create('numbered', FFolder + '/shared/app.log', TPatternLayout.Create('%m%n'));
+  Appender.UsePattern(FFolder + '/shared/app.%i.log');
+  Appender.MaxBytes := 1;
+  Appender.MaxFiles := 1;
+  for Round := 0 to 3 do
+    Appender.Append(NewEvent('n' + IntToStr(Round), 0));
+  AssertEquals('n2|', Content('shared/app.3.log'));
+  AssertFalse(Exists('shared/app.2.log'));
+  Appender.UsePattern('');
+  Appender.Daily := True;
+  Appender.MaxBytes := 0;
+  Appender.LocalTime := False;
+  for Round := 1 to 4 do
+    Appender.Append(NewEvent('d' + IntToStr(Round), Round * Day));
+  AssertEquals('d3|', Content('shared/app.log.2026-12-25'));
+  AssertFalse(Exists('shared/app.log.2026-12-24'));
+  AssertEquals('mine', Content('shared/app.1.log.txt'));
+  AssertEquals('mine', Content('shared/app.one.log'));
+  AssertEquals('mine', Content('shared/app.log.backup'));
+  AssertEquals('mine', Content('shared/app.log.2026-12-22.tar'));
+  AssertEquals('mine', Content('shared/notes.txt'));
+  Appender.Close();
+end;
+
+(* The folder of the pattern cannot be made: the lines stay in the file, none is lost. *)
+procedure TLogkitConfigTests.TestAFileThatCannotBePutAside;
+var
+  Appender: TRollingFileAppender;
+begin
+  Save('in-the-way', 'a file where a folder is wanted');
+  Appender := TRollingFileAppender.Create('stuck', FFolder + '/stuck.log', TPatternLayout.Create('%m%n'));
+  Appender.UsePattern(FFolder + '/in-the-way/old/stuck.%i.log');
+  Appender.MaxBytes := 4;
+  Appender.Append(NewEvent('a', 0));
+  Appender.Append(NewEvent('b', 0));
+  Appender.Append(NewEvent('c', 0));
+  AssertEquals(1, Appender.RollFailures);
+  AssertEquals(0, Appender.Rolls);
+  { not at every line: when as much again has been written }
+  Appender.Append(NewEvent('d', 0));
+  AssertEquals(1, Appender.RollFailures);
+  Appender.Append(NewEvent('e', 0));
+  AssertEquals(2, Appender.RollFailures);
+  AssertEquals('a|b|c|d|e|', Content('stuck.log'));
+  AssertEquals(5, Int(Appender.Written));
+  AssertEquals(0, Int(Appender.Failures));
+  { the obstacle goes away: the file is put aside at last }
+  DeleteTree(FFolder + '/in-the-way');
+  Appender.Append(NewEvent('f', 0));
+  Appender.Append(NewEvent('g', 0));
+  Appender.Append(NewEvent('h', 0));
+  AssertEquals(1, Appender.Rolls);
+  AssertTrue(Exists('in-the-way/old/stuck.1.log'));
+  Appender.Close();
+end;
+
+procedure TLogkitConfigTests.TestFilePatternErrors;
+const
+  Rolling = 'appender.r.type = RollingFile' + #10 + 'appender.r.policies.size.size = 1KB' + #10;
+begin
+  AssertEquals('pattern, position 0: a file pattern needs %d{format}, %i or both', PatternProblem('archive/site.log'));
+  AssertEquals('pattern, position 22: compression of the files put aside is not there yet: take the ending away',
+    PatternProblem('a.%d{yyyy-MM-dd}.log.gz'));
+  AssertEquals('pattern, position 5: %i can be there once only', PatternProblem('a.%i.%i'));
+  AssertEquals('pattern, position 0: %i goes in the name of the file, not in a folder', PatternProblem('%i/a.%d.log'));
+  AssertEquals('pattern, position 2: the date of a file pattern is made of yyyy MM dd HH mm ss', PatternProblem('a.%d{yy}.log'));
+  AssertEquals('pattern, position 2: the date of a file pattern is made of yyyy MM dd HH mm ss', PatternProblem('a.%d{HH:mm:ss.SSS}'));
+  AssertEquals('pattern, position 13: the name of the file wants some fixed text at its start or at its end', PatternProblem('%d{yyyy-MM-dd}'));
+  AssertEquals('pattern, position 9: the name of the file wants some fixed text at its start or at its end', PatternProblem('archive/%i'));
+  AssertEquals('pattern, position 7: the name of the file, after the last slash, needs %d{format} or %i', PatternProblem('%d/a.log'));
+  AssertEquals('pattern, position 2: in a file pattern only %d{format}, %i and %% mean something', PatternProblem('a.%m.log'));
+  AssertEquals('pattern, position 5: a date format in a file name cannot hold a slash or a space: put the slash outside the braces',
+    PatternProblem('arch/%d{yyyy/MM}.log'));
+  AssertEquals('pattern, position 2: a %d{ that is not closed', PatternProblem('a.%d{yyyy'));
+  AssertEquals('pattern, position 2: a % at the end', PatternProblem('a.%'));
+  AssertEquals('accepted', PatternProblem('archive/100%%.%d.%i.log'));
+  AssertEquals('accepted', PatternProblem(''));
+  { from a configuration: the line of the key }
+  AssertEquals('4 file pattern, position 6: compression of the files put aside is not there yet: take the ending away',
+    Problem(Rolling + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.filePattern = x.%i.gz'));
+  AssertEquals('accepted',
+    Problem(Rolling + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.filePattern = ' + FFolder + '/x.%i.log'));
+  AssertEquals('1 unknown key: appender.f.filePattern',
+    Problem('appender.f.filePattern = x.%i.log' + #10 + 'appender.f.type = File' + #10 + 'appender.f.fileName = ' + FFolder + '/f.log'));
 end;
 
 procedure TLogkitConfigTests.TestJsonLayout;
@@ -485,7 +726,7 @@ begin
     Problem('appender.r.type = RollingFile' + #10 + 'appender.r.fileName = ' + FFolder + '/r.log'));
   AssertEquals('3 not a size (10MB, 500KB, 1GB)',
     Problem('appender.r.type = RollingFile' + #10 + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.policies.size.size = big'));
-  AssertEquals('3 the only interval is 1: one file a day',
+  AssertEquals('3 the only interval is 1: one file a day, or a period of the filePattern',
     Problem('appender.r.type = RollingFile' + #10 + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.policies.time.interval = 7'));
   AssertEquals('4 not a number from 1: 0',
     Problem('appender.r.type = RollingFile' + #10 + 'appender.r.fileName = ' + FFolder + '/r.log' + #10

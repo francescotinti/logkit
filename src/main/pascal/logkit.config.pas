@@ -25,7 +25,9 @@
 
    Appender types: Console (target = SYSTEM_ERR, the default, or SYSTEM_OUT), File, RollingFile
    (fileName; policies.size.size with KB, MB or GB; policies.time.interval = 1 for one file a
-   day; strategy.max for how many are kept), Memory (maxLines). Layout types: PatternLayout (the
+   day; strategy.max for how many are kept; filePattern = archive/shop.%d{yyyy-MM-dd}.%i.log
+   for where the files put aside go and what they are called: with it the period of
+   policies.time is the one of its %d, a month, a day, an hour), Memory (maxLines). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -430,11 +432,19 @@ begin
       if Entries.Find(Prefix + 'policies.time.interval') >= 0 then
       begin
         if Entries.Take(Prefix + 'policies.time.interval') <> '1' then
-          raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'policies.time.interval'), 'the only interval is 1: one file a day');
+          raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'policies.time.interval'),
+            'the only interval is 1: one file a day, or a period of the filePattern');
         Rolling.Daily := True;
       end;
       if Entries.Find(Prefix + 'strategy.max') >= 0 then
         Rolling.MaxFiles := NeedNumber(Entries, Prefix + 'strategy.max', 1);
+      if Entries.Find(Prefix + 'filePattern') >= 0 then
+        try
+          Rolling.UsePattern(Entries.Take(Prefix + 'filePattern'));
+        except
+          on E: ELogPattern do
+            raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'filePattern'), 'file ' + E.Message);
+        end;
       if (Rolling.MaxBytes = 0) and not Rolling.Daily then
         raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'),
           'a RollingFile wants policies.size.size, policies.time.interval or both');
