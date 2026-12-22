@@ -400,8 +400,11 @@ const
   Rolling = 'appender.r.type = RollingFile' + #10 + 'appender.r.policies.size.size = 1KB' + #10;
 begin
   AssertEquals('pattern, position 0: a file pattern needs %d{format}, %i or both', PatternProblem('archive/site.log'));
-  AssertEquals('pattern, position 22: compression of the files put aside is not there yet: take the ending away',
-    PatternProblem('a.%d{yyyy-MM-dd}.log.gz'));
+  AssertEquals('accepted', PatternProblem('a.%d{yyyy-MM-dd}.log.gz'));
+  AssertEquals('pattern, position 23: of the compressed endings only .gz is there', PatternProblem('a.%d{yyyy-MM-dd}.log.zip'));
+  AssertEquals('pattern, position 7: of the compressed endings only .gz is there', PatternProblem('a.%i.bz2'));
+  AssertEquals('pattern, position 0: a file pattern needs %d{format}, %i or both', PatternProblem('.gz'));
+  AssertEquals('pattern, position 13: the name of the file wants some fixed text at its start or at its end', PatternProblem('%d{yyyy-MM-dd}.gz'));
   AssertEquals('pattern, position 5: %i can be there once only', PatternProblem('a.%i.%i'));
   AssertEquals('pattern, position 0: %i goes in the name of the file, not in a folder', PatternProblem('%i/a.%d.log'));
   AssertEquals('pattern, position 2: the date of a file pattern is made of yyyy MM dd HH mm ss', PatternProblem('a.%d{yy}.log'));
@@ -417,8 +420,10 @@ begin
   AssertEquals('accepted', PatternProblem('archive/100%%.%d.%i.log'));
   AssertEquals('accepted', PatternProblem(''));
   { from a configuration: the line of the key }
-  AssertEquals('4 file pattern, position 6: compression of the files put aside is not there yet: take the ending away',
-    Problem(Rolling + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.filePattern = x.%i.gz'));
+  AssertEquals('4 file pattern, position 6: of the compressed endings only .gz is there',
+    Problem(Rolling + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.filePattern = x.%i.xz'));
+  AssertEquals('accepted',
+    Problem(Rolling + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.filePattern = ' + FFolder + '/x.%i.log.gz'));
   AssertEquals('accepted',
     Problem(Rolling + 'appender.r.fileName = ' + FFolder + '/r.log' + #10 + 'appender.r.filePattern = ' + FFolder + '/x.%i.log'));
   AssertEquals('1 unknown key: appender.f.filePattern',

@@ -84,7 +84,7 @@ Rolling by size alone uses the names of `logrotate`: `shop.log.1` is the newest,
 the one before. With `Daily` the file put aside takes the day of what it holds,
 `shop.log.2026-12-21`, and a number after it when a day has more than one
 (`shop.log.2026-12-21.2`); the oldest by time of last change are deleted. The day is the one of
-the place, or of `Offset` when `LocalTime` is false. Nothing is compressed.
+the place, or of `Offset` when `LocalTime` is false. Nothing is compressed, unless a pattern says so (below).
 
 `UsePattern` (in a configuration, `filePattern`) says where the files put aside go and what they
 are called, as in log4j2:
@@ -106,7 +106,20 @@ are called, as in log4j2:
 - A file that cannot be put aside (the folder cannot be made, no room) is counted in
   `RollFailures` and writing goes on in the same file: no line is lost for that. By size, it is
   tried again when as much again has been written.
-- A pattern ending in `.gz` or `.zip` is refused: compression is not there yet.
+- A pattern ending in `.gz` compresses the files put aside:
+
+      Rolling.UsePattern('/var/log/shop/archive/shop.%d{yyyy-MM-dd}.%i.log.gz');
+
+  The file is moved under the name without `.gz` and compressed in a thread of its own
+  (`logkit.gzip`): who writes does not wait for it. When the compressed copy is whole it takes
+  the place of the file, with the same time of last change. It is written with the Deflate of
+  the Blaise library (`Compression.Gzip`), nothing of the system, a megabyte at a time, each a
+  member of the gzip file: memory stays the same however large the file, and `gzip`, `zcat` and
+  `zgrep` read the members as one text. `MaxFiles` counts compressed and not yet compressed
+  together. `Close` does not wait for the compression, `WaitForCompression` does; a file left
+  uncompressed by a program that was stopped is compressed at the next file put aside (those of
+  the same folder). A file that cannot be compressed stays as it is (`CompressFailures`).
+  `.zip`, `.bz2` and `.xz` are refused.
 
 The idea of an archive folder is the one of `EnhancedDailyRollingFileAppender` in
 [openutils-log4j](https://github.com/openmindlab/openutils-log4j) (Apache-2.0); nothing of its
@@ -258,7 +271,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 |---|---|
 | `Console` | `target` = `SYSTEM_ERR` (default) or `SYSTEM_OUT` |
 | `File` | `fileName` |
-| `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`) |
+| `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`, with `.gz` at the end to compress) |
 | `Memory` | `maxLines` |
 | `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
@@ -280,7 +293,7 @@ stay valid. Nothing is applied unless everything is right: an unknown key, a lev
 exist, a file that cannot be opened are an `ELogConfig` with the line (`Line`, `Problem`), and
 what was in force stays. A wrong file is reported once by `ReloadIfChanged`, not at every call.
 
-Not from log4j2: compression, intervals other than 1, `%d` letters other than those above,
+Not from log4j2: compression other than `.gz`, intervals other than 1, `%d` letters other than those above,
 `fileIndex`, `Delete` actions (there is `strategy.max`), filters other than the
 threshold, asynchronous loggers (there is the `Async` appender), `monitorInterval` (the program calls `ReloadIfChanged` when
 it wants).
@@ -302,7 +315,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (44 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (49 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.

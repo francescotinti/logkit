@@ -6,7 +6,8 @@ uses
   logkit.tests,
   logkit.config.tests,
   logkit.async.tests,
-  logkit.mail.tests;
+  logkit.mail.tests,
+  logkit.gzip.tests;
 
 begin
   Halt(RunAll());

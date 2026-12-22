@@ -8,7 +8,7 @@ unit logkit.appender;
 interface
 
 uses
-  SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, logkit.lock, logkit.event, logkit.layout;
+  SysUtils, StrUtils, Generics.Collections, DateUtils, IO.Files, logkit.lock, logkit.event, logkit.layout, logkit.gzip;
 
 type
   { A log file that cannot be opened. }
@@ -103,7 +103,13 @@ type
     In the date of a pattern only yyyy MM dd HH mm ss mean something. The moments are in the
     time of the place, or of Offset if LocalTime is false. A file found at the start with
     something in it counts for the period it was last written in. If a file cannot be put
-    aside (RollFailures) writing goes on in the same file: no line is lost for that. *)
+    aside (RollFailures) writing goes on in the same file: no line is lost for that.
+
+    A pattern that ends in .gz compresses each file after it was put aside, in a thread of
+    its own (logkit.gzip): writing does not wait for it. The file is moved under the name
+    without .gz, and loses it when its compressed copy is whole; one found there at the next
+    turn (the program was stopped meanwhile) is compressed then. Close does not wait either:
+    WaitForCompression does. *)
   TRollingFileAppender = class(TFileAppender)
   private
     FSize: Int64;
@@ -120,6 +126,10 @@ type
     { the shape of the names of the files put aside, for MaxFiles: the fixed bytes as they
       are, byte 1 where a digit goes, byte 2 where the number of %i goes }
     FNameShape: string;
+    { the pattern ended in .gz: the files put aside are compressed, by FCompressor }
+    FCompress: Boolean;
+    FCompressor: TLogCompressor;
+    procedure QueueCompression(const Folder: string);
     function ZoneOffset: TTimeZoneOffset;
     function PeriodOf(Moment: TInstant): string;
     function Expand(Moment: TInstant; Number: Int): string;
@@ -138,10 +148,17 @@ type
     LocalTime: Boolean;
     Offset: TTimeZoneOffset;
     constructor Create(const AName, AFileName: string; ALayout: TLogLayout);
-    { An ELogPattern if the pattern cannot be read, has neither %d nor %i, or asks for
-      compression (.gz, .zip: not there yet). '' goes back to the names without a pattern. }
+    { An ELogPattern if the pattern cannot be read, has neither %d nor %i, or ends in .zip,
+      .bz2 or .xz. A pattern that ends in .gz compresses the files put aside (above). '' goes
+      back to the names without a pattern. }
     procedure UsePattern(const Pattern: string);
     property FilePattern: string read FFilePattern;
+    property Compressed: Boolean read FCompress;
+    { Returns when no file put aside is waiting to be compressed. Close does not wait. }
+    procedure WaitForCompression;
+    { How many files were compressed, and how many could not be (they stay as they are). }
+    function CompressedFiles: Int;
+    function CompressFailures: Int;
     { How many times the file was put aside, and how many times it could not be. }
     Rolls: Int;
     RollFailures: Int;
@@ -370,6 +387,8 @@ begin
   FHasDate := False;
   FHasIndex := False;
   FNameShape := '';
+  FCompress := False;
+  FCompressor := nil;
 end;
 
 function AllDigits(const Text: string): Boolean;
@@ -456,28 +475,38 @@ var
   Texts: TList<String>;
   Literal: TStringBuilder;
   Position, Closing, Index, Slash, LastSlashPiece: Int;
-  Format, Lower, Tail, NamePrefix, NameSuffix, NameShape: string;
-  HasDate, HasIndex: Boolean;
+  Format, Lower, Tail, NamePrefix, NameSuffix, NameShape, Body: string;
+  HasDate, HasIndex, Zip: Boolean;
 begin
+  { .gz at the end is not part of the names: it says that the files are compressed }
+  Body := Pattern;
+  Lower := LowerCase(Pattern);
+  Zip := EndsStr('.gz', Lower);
+  if Zip then
+    Body := Copy(Pattern, 0, Length(Pattern) - 3);
+  if EndsStr('.zip', Lower) or EndsStr('.bz2', Lower) or EndsStr('.xz', Lower) then
+    raise ELogPattern.CreateAt('of the compressed endings only .gz is there', Length(Pattern) - 1);
+  if Zip and (Body = '') then
+    raise ELogPattern.CreateAt('a file pattern needs %d{format}, %i or both', 0);
   Kinds := TList<Int>.Create();
   Texts := TList<String>.Create();
   HasDate := False;
   HasIndex := False;
   Literal := TStringBuilder.Create();
   Position := 0;
-  while Position < Length(Pattern) do
+  while Position < Length(Body) do
   begin
-    if Pattern[Position] <> 37 then
+    if Body[Position] <> 37 then
     begin
-      if Pattern[Position] < 32 then
+      if Body[Position] < 32 then
         raise ELogPattern.CreateAt('a control character', Position);
-      Literal.AppendByte(Pattern[Position]);
+      Literal.AppendByte(Body[Position]);
       Position := Position + 1;
       Continue;
     end;
-    if Position + 1 >= Length(Pattern) then
+    if Position + 1 >= Length(Body) then
       raise ELogPattern.CreateAt('a % at the end', Position);
-    if Pattern[Position + 1] = 37 then
+    if Body[Position + 1] = 37 then
     begin
       Literal.AppendByte(37);
       Position := Position + 2;
@@ -489,7 +518,7 @@ begin
       Texts.Add(Literal.ToString());
       Literal := TStringBuilder.Create();
     end;
-    if Pattern[Position + 1] = 105 then
+    if Body[Position + 1] = 105 then
     begin
       if HasIndex then
         raise ELogPattern.CreateAt('%i can be there once only', Position);
@@ -498,17 +527,17 @@ begin
       HasIndex := True;
       Position := Position + 2;
     end
-    else if Pattern[Position + 1] = 100 then
+    else if Body[Position + 1] = 100 then
     begin
       Format := 'yyyy-MM-dd';
       Closing := Position + 2;
-      if (Closing < Length(Pattern)) and (Pattern[Closing] = 123) then
+      if (Closing < Length(Body)) and (Body[Closing] = 123) then
       begin
-        while (Closing < Length(Pattern)) and (Pattern[Closing] <> 125) do
+        while (Closing < Length(Body)) and (Body[Closing] <> 125) do
           Closing := Closing + 1;
-        if Closing >= Length(Pattern) then
+        if Closing >= Length(Body) then
           raise ELogPattern.CreateAt('a %d{ that is not closed', Position);
-        Format := Copy(Pattern, Position + 3, Closing - Position - 3);
+        Format := Copy(Body, Position + 3, Closing - Position - 3);
         Closing := Closing + 1;
       end;
       if Format = '' then
@@ -531,13 +560,10 @@ begin
     Kinds.Add(0);
     Texts.Add(Literal.ToString());
   end;
-  if Pattern <> '' then
+  if Body <> '' then
   begin
     if not HasDate and not HasIndex then
       raise ELogPattern.CreateAt('a file pattern needs %d{format}, %i or both', 0);
-    Lower := LowerCase(Pattern);
-    if EndsStr('.gz', Lower) or EndsStr('.zip', Lower) or EndsStr('.bz2', Lower) or EndsStr('.xz', Lower) then
-      raise ELogPattern.CreateAt('compression of the files put aside is not there yet: take the ending away', Length(Pattern) - 1);
   end;
   { the shape of the name: what follows the last slash }
   NameShape := '';
@@ -570,16 +596,17 @@ begin
       NameShape := NameShape + #2;
   if (Kinds.Count > 0) and (Kinds[Kinds.Count - 1] = 0) and (Kinds.Count - 1 > LastSlashPiece) then
     NameSuffix := Texts[Kinds.Count - 1];
-  if Pattern <> '' then
+  if Body <> '' then
   begin
     if LastSlashPiece = Kinds.Count - 1 then
-      raise ELogPattern.CreateAt('the name of the file, after the last slash, needs %d{format} or %i', Length(Pattern) - 1);
+      raise ELogPattern.CreateAt('the name of the file, after the last slash, needs %d{format} or %i', Length(Body) - 1);
     if (NamePrefix = '') and (NameSuffix = '') then
-      raise ELogPattern.CreateAt('the name of the file wants some fixed text at its start or at its end', Length(Pattern) - 1);
+      raise ELogPattern.CreateAt('the name of the file wants some fixed text at its start or at its end', Length(Body) - 1);
   end;
   FLock.Lock();
   try
     FFilePattern := Pattern;
+    FCompress := Zip;
     FNameShape := NameShape;
     FPieceKinds := Kinds;
     FPieceTexts := Texts;
@@ -712,9 +739,9 @@ begin
     Name := Entries[Index].Name;
     if (Entries[Index].Kind <> fkFile) or ((Name = OwnName) and (Folder = OwnFolder)) then
       Continue;
-    Mine := FitsShape(Name, Shape);
+    Mine := FitsShape(Name, Shape) or (FCompress and FitsShape(Name, Shape + '.gz'));
     if not Mine and NumberAtTheEnd then
-      Mine := FitsShape(Name, Shape + '.' + #2);
+      Mine := FitsShape(Name, Shape + '.' + #2) or (FCompress and FitsShape(Name, Shape + '.' + #2 + '.gz'));
     if Mine then
     begin
       Names.Add(Name);
@@ -763,25 +790,87 @@ end;
 { Where a file called Base goes when others of its period are already there: Base, then
   Base.2, Base.3…, always one more than the highest, so that the highest is the newest even
   after the oldest were deleted. }
-function NumberedAtTheEnd(const Base: string): string;
+function NumberedAtTheEnd(const Base: string; Zipped: Boolean): string;
 var
   Folder, Name: string;
-  Highest: Int;
+  Highest, Other: Int;
 begin
   SplitPath(Base, Folder, Name);
   Highest := HighestNumber(Folder, Name + '.', '');
-  if (Highest = 0) and (GetFileKind(Base) = fkNone) then
+  if Zipped then
+  begin
+    { the ones before are there compressed: Base.gz, Base.2.gz }
+    Other := HighestNumber(Folder, Name + '.', '.gz');
+    if Other > Highest then
+      Highest := Other;
+  end;
+  if (Highest = 0) and (GetFileKind(Base) = fkNone) and not (Zipped and (GetFileKind(Base + '.gz') <> fkNone)) then
     Exit(Base);
   if Highest < 1 then
     Highest := 1;
   Result := Base + '.' + IntToStr(Highest + 1);
 end;
 
+{ Every file of Folder with a name of the pattern and not yet compressed goes to the
+  compressor: the one just put aside, and any left by a program that was stopped. }
+procedure TRollingFileAppender.QueueCompression(const Folder: string);
+var
+  OwnFolder, OwnName, Name: string;
+  Entries: TList<TDirEntry>;
+  Index: Int;
+begin
+  if FCompressor = nil then
+    FCompressor := TLogCompressor.Create();
+  SplitPath(FFileName, OwnFolder, OwnName);
+  Entries := ListDirectory(Folder);
+  for Index := 0 to Entries.Count - 1 do
+  begin
+    Name := Entries[Index].Name;
+    if (Entries[Index].Kind <> fkFile) or ((Name = OwnName) and (Folder = OwnFolder)) then
+      Continue;
+    if FitsShape(Name, FNameShape) or (not FHasIndex and FitsShape(Name, FNameShape + '.' + #2)) then
+    begin
+      if Folder = '/' then
+        FCompressor.Add('/' + Name)
+      else
+        FCompressor.Add(Folder + '/' + Name);
+    end;
+  end;
+end;
+
+procedure TRollingFileAppender.WaitForCompression;
+var
+  Compressor: TLogCompressor;
+begin
+  FLock.Lock();
+  try
+    Compressor := FCompressor;
+  finally
+    FLock.Unlock();
+  end;
+  if Compressor <> nil then
+    Compressor.Wait();
+end;
+
+function TRollingFileAppender.CompressedFiles: Int;
+begin
+  Result := 0;
+  if FCompressor <> nil then
+    Result := FCompressor.Done();
+end;
+
+function TRollingFileAppender.CompressFailures: Int;
+begin
+  Result := 0;
+  if FCompressor <> nil then
+    Result := FCompressor.Failures();
+end;
+
 { The file goes where the pattern, or the names without a pattern, say. }
 procedure TRollingFileAppender.PutAside;
 var
   Target, Folder, Name, Before, After, Piece: string;
-  Index: Int;
+  Index, Highest, Other: Int;
   Seen: Boolean;
   Zone: TTimeZoneOffset;
 begin
@@ -809,19 +898,28 @@ begin
             Before := Before + Piece;
         end;
       SplitPath(Before, Folder, Name);
-      Target := Expand(FMoment, HighestNumber(Folder, Name, After) + 1);
+      Highest := HighestNumber(Folder, Name, After);
+      if FCompress then
+      begin
+        Other := HighestNumber(Folder, Name, After + '.gz');
+        if Other > Highest then
+          Highest := Other;
+      end;
+      Target := Expand(FMoment, Highest + 1);
     end
     else
-      Target := NumberedAtTheEnd(Expand(FMoment, 0));
+      Target := NumberedAtTheEnd(Expand(FMoment, 0), FCompress);
     SplitPath(Target, Folder, Name);
     if GetFileKind(Folder) = fkNone then
       ForceDirectories(Folder);
     MovePath(FFileName, Target, False);
     Prune(Folder, FNameShape, not FHasIndex);
+    if FCompress then
+      QueueCompression(Folder);
   end
   else if Daily then
   begin
-    MovePath(FFileName, NumberedAtTheEnd(FFileName + '.' + FDay), False);
+    MovePath(FFileName, NumberedAtTheEnd(FFileName + '.' + FDay, False), False);
     SplitPath(FFileName, Folder, Name);
     Prune(Folder, Name + '.' + DateShape('yyyy-MM-dd'), True);
   end
