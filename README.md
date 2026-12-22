@@ -74,6 +74,7 @@ reopens the files after another program has rotated them (`logrotate`), `CloseAl
 | `TRollingFileAppender` | a file that is put aside when it passes `MaxBytes`, when the day changes (`Daily`), or both; `MaxFiles` says how many of those put aside are kept |
 | `TMemoryAppender` | the last `MaxLines` lines in memory: for tests, or a page that shows the latest |
 | `TMailAppender` (unit `logkit.mail`) | a mail for an error, with the lines before it; repeated errors counted in one summary (below) |
+| `TSocketAppender` (unit `logkit.socket`) | each event to another machine, over TCP or UDP (below) |
 | `TAsyncAppender` (unit `logkit.async`) | a queue and a thread of its own in front of other appenders: the program does not wait for the disk (below) |
 
 Every appender has a `Threshold`: events under it are not written by that appender (errors only
@@ -196,6 +197,36 @@ ideas of [openutils-log4j](https://github.com/openmindlab/openutils-log4j)
 (`DynamicSubjectSMTPAppender`, `AlternateSMTPAppender`, `ExtendedSmtpAppender`; Apache-2.0);
 nothing of its code is here.
 
+## To another machine
+
+    Far := TSocketAppender.Create('far', 'logs.example.com', 5170, False, TJsonLayout.Create());
+    Behind := TAsyncAppender.Create('far-queue');
+    Behind.Add(Far);
+    LogRepository().AddAppender('', Behind);
+
+The text of each event, as the layout composes it, goes to `host:port` over TCP (`False`) or
+UDP (`True`). With a `TJsonLayout` that is one JSON object per line, what the TCP and UDP
+inputs of Logstash, Vector and Fluent Bit read. It is log4j's `SocketAppender`.
+
+- **Creating it does not connect**: a collector that is down does not stop the program from
+  starting. The first event connects; the name is looked up at every connection.
+- **An event that cannot be sent is counted (`Failures`) and lost**: nothing is kept for later
+  (log4j's `immediateFail = true`, the only way here).
+- After a connection that failed, nothing is tried for `ReconnectDelayMs` (5 seconds): the
+  events in between fail at once. 0 tries at every event.
+- Connecting waits at most `ConnectTimeoutMs`, and sending at most `WriteTimeoutMs` when the
+  other side does not read (2 seconds each): for that long whoever logs waits, so **put it
+  behind a `TAsyncAppender`**, as above.
+- **TCP gives no receipt**: what was sent just before the other side went away can be lost
+  without anyone knowing. Before each event the appender looks whether the other side has
+  closed, so a collector that was restarted is noticed at the first event after it, which is
+  the one lost; a cable that is pulled is noticed only when the system says so.
+- UDP: one datagram per event, at most 65507 bytes of text (a longer one is a failure); nobody
+  says whether it arrived.
+- `Reopen` closes the connection: the next event opens a new one.
+
+No TLS yet, IPv4 and IPv6 as the system resolves the name. Not there: a syslog layout.
+
 ## The pattern
 
 | | |
@@ -274,6 +305,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `RollingFile` | `fileName`; `policies.size.size` (`KB`, `MB`, `GB`); `policies.time.interval = 1` for a file a day, or a period of the pattern; `strategy.max`; `filePattern` (above: `archive/shop.%d{yyyy-MM-dd}.%i.log`, with `.gz` at the end to compress) |
 | `Memory` | `maxLines` |
 | `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
+| `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `SSL` is refused: no TLS yet |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
@@ -315,7 +347,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (49 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (55 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.
@@ -324,6 +356,8 @@ Tested with eight threads logging at once into a rolling file (every line arrive
 and through the queue of an `Async` appender (also in order, thread by thread).
 Tested with other files in the folder of the files put aside: none is deleted.
 The mail appender is tested with a sender that records; a real relay is the program's side.
+The socket appender is tested against listeners of the test program, on the loopback address: a
+collector that stops and comes back, one that never reads, datagrams.
 Not tested: a pattern on another disk than the file (the move becomes a copy), two programs writing the same rolling file (each would put it aside on its own: give
 each program its file), a disk that fills up, a day that changes while the program runs for real
 (the tests give the events their moment).

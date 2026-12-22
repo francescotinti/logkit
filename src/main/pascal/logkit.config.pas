@@ -33,7 +33,8 @@
    mail for an error, sent the way the program says with LogMailUse: to; subject, a pattern;
    triggerLevel, error if not said; bufferSize, how many lines before the error go with it;
    burstSummarizingSeconds, to count the errors that repeat instead of sending each;
-   maxPerHour). Layout types: PatternLayout (the
+   maxPerHour), Socket (host, port; protocol = TCP, the default, or UDP; connectTimeoutMillis,
+   writeTimeoutMillis, reconnectionDelayMillis). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -50,7 +51,7 @@ interface
 
 uses
   SysUtils, StrUtils, Generics.Collections, IO.Files, logkit.event, logkit.layout, logkit.json, logkit.appender,
-  logkit.async, logkit.mail, logkit.logger;
+  logkit.async, logkit.mail, logkit.socket, logkit.logger;
 
 type
   ELogConfig = class(Exception)
@@ -383,6 +384,8 @@ var
   Rolling: TRollingFileAppender;
   Memory: TMemoryAppender;
   Mail: TMailAppender;
+  Remote: TSocketAppender;
+  Protocol: string;
   Bytes: Int64;
 begin
   Prefix := 'appender.' + Id + '.';
@@ -482,6 +485,29 @@ begin
       Mail.SummarySeconds := NeedNumber(Entries, Prefix + 'burstSummarizingSeconds', 0);
     if Entries.Find(Prefix + 'maxPerHour') >= 0 then
       Mail.MaxPerHour := NeedNumber(Entries, Prefix + 'maxPerHour', 0);
+  end
+  else if Kind = 'Socket' then
+  begin
+    if Trim(Entries.Take(Prefix + 'host')) = '' then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the Socket appender ' + Id + ' has no host');
+    if Entries.Find(Prefix + 'port') < 0 then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the Socket appender ' + Id + ' has no port');
+    Protocol := UpperCase(Trim(Entries.Take(Prefix + 'protocol')));
+    if (Protocol = 'SSL') or (Protocol = 'TLS') then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'protocol'), 'the protocol is TCP or UDP: TLS is not there yet');
+    if (Protocol <> '') and (Protocol <> 'TCP') and (Protocol <> 'UDP') then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'protocol'), 'the protocol is TCP or UDP');
+    Remote := TSocketAppender.Create(Name, Trim(Entries.Take(Prefix + 'host')),
+      NeedNumber(Entries, Prefix + 'port', 1), Protocol = 'UDP', Layout);
+    if Remote.Port > 65535 then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'port'), 'a port is a number from 1 to 65535');
+    if Entries.Find(Prefix + 'connectTimeoutMillis') >= 0 then
+      Remote.ConnectTimeoutMs := NeedNumber(Entries, Prefix + 'connectTimeoutMillis', 1);
+    if Entries.Find(Prefix + 'writeTimeoutMillis') >= 0 then
+      Remote.WriteTimeoutMs := NeedNumber(Entries, Prefix + 'writeTimeoutMillis', 1);
+    if Entries.Find(Prefix + 'reconnectionDelayMillis') >= 0 then
+      Remote.ReconnectDelayMs := NeedNumber(Entries, Prefix + 'reconnectionDelayMillis', 0);
+    Result := Remote;
   end
   else if Kind = 'Memory' then
   begin
