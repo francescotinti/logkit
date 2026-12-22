@@ -254,6 +254,44 @@ Tested against a TLS server of the test program (Blaise's TLS 1.3, with the cert
 `src/test/tls`, made for the tests: its key is no secret) through both providers, and by hand
 against `openssl s_server` with `-tls1_2` and `-tls1_3`.
 
+### HTTP
+
+    Web := THttpAppender.Create('web', 'https://logs.example.com/ingest', TJsonLayout.Create());
+    Web.Header('Authorization', 'Bearer ' + Token);
+    Web.BatchSize := 100;       // 1 if not said: a request for each event
+    Web.BatchMillis := 1000;    // the first of a group does not wait longer than this
+
+`THttpAppender` (unit `logkit.http`) sends the events with POST (or PUT) to a collector.
+
+- **The body is the text of the events, one after the other**, as the layout wrote them. With
+  `TJsonLayout` that is a JSON object on each line (NDJSON, `application/x-ndjson`), which
+  Vector, Fluent Bit, Logstash and VictoriaLogs read as it is. The formats that want an envelope
+  of their own are **not** made: the push of Loki, the `_bulk` of Elasticsearch with its action
+  lines.
+- **An answer from 200 to 299 means written; any other, and no answer, means not written**, for
+  every event of the request: counted in `Failures`, and lost (nothing is kept to be sent
+  again). `LastStatus` and `LastError` say what happened.
+- **Groups**: with `BatchSize` above 1 the events wait in memory until there are that many, or
+  the body passes 1 MB, or the oldest has waited `BatchMillis`. That time is looked at by the
+  thread of the `TAsyncAppender` the appender is behind (about once a second), or by the program
+  with `LogHttpTick` when there is no queue. `Close` sends what waits; a program that is killed
+  loses it.
+- **The connection is kept** between the requests when the answer says its length. One that the
+  collector closed in the meantime is opened again and the request made again once: an event
+  can then arrive twice, when the collector had taken the request and closed before answering.
+- `https://` is TLS as above: the certificate and its name always verified, `UseTls` for the PEM
+  file of who signed it.
+- Each request waits for its answer (`ReadTimeoutMs`, 5000): put the appender behind a
+  `TAsyncAppender`. After a silence or a failure to connect nothing is tried for
+  `ReconnectDelayMs`.
+- A header cannot be Host, Content-Length, Content-Type (that is `ContentType`), Connection or
+  Transfer-Encoding, nor hold an end of line. An address with a name and a password in it is
+  refused: they belong in a header.
+- Not there: compression of the body, redirects (a 301 is a failure), proxies, HTTP/2.
+
+Tested against an HTTP server of the test program, plain and over TLS (answers that say no,
+connections that end in every way, a collector that keeps silent); not against a real collector.
+
 ### Syslog
 
     Layout := TSyslogLayout.Create(True);        // True: RFC 5424; False: the old BSD format
@@ -363,6 +401,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `SMTP` | `to`; `subject` (a pattern, `%p %c: %m` if not said); `triggerLevel` (`error`); `bufferSize` (20); `burstSummarizingSeconds` (0: every error is a mail); `maxPerHour` (30). The sender is the one the program gave with `LogMailUse` before reading the file: host, port, sender address and credentials are the program's business, and keys such as `smtpHost` are refused |
 | `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `protocol` = `SSL` (or `TLS`) for TLS over TCP, with `ssl.trustStore.location` (a PEM file, not a Java key store) and `ssl.hostName`; `ssl.verifyHostName = false` is refused |
 | `Syslog` | a `Socket` with the layout of syslog: `host`, `port`, `protocol` and the timeouts as above; `format` = `RFC5424` (default; log4j's is `BSD`, which has no place for the context) or `BSD`; `facility` (`LOCAL0`); `appName`; `hostName` (the machine's); `newLine` (`true` over TCP, `false` over UDP); `includeLogger` (`true`); for RFC 5424 `includeMDC` (`true`), `mdcId` (`mdc`), `enterpriseNumber` (32473). No `layout.…` keys |
+| `Http` | `url` (`http://` or `https://`, with the `ssl.` keys of `Socket`); `method` = `POST` (the default) or `PUT`; `headers.NAME = value` (a value can come from the environment: `${env:LOG_TOKEN}`); `contentType`; `batchSize` (1), `batchMillis` (1000); `connectTimeoutMillis`, `writeTimeoutMillis`, `readTimeoutMillis`, `reconnectionDelayMillis` |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
@@ -404,7 +443,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (65 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (73 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.

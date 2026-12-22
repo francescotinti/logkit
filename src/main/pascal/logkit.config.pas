@@ -37,7 +37,10 @@
    ssl.trustStore.location = a PEM file and ssl.hostName; connectTimeoutMillis,
    writeTimeoutMillis, reconnectionDelayMillis), Syslog (a Socket with the layout of syslog:
    format = RFC5424, the default, or BSD; facility, LOCAL0 if not said; appName; hostName;
-   newLine; includeLogger; includeMDC, mdcId, enterpriseNumber for the context in RFC5424). Layout types: PatternLayout (the
+   newLine; includeLogger; includeMDC, mdcId, enterpriseNumber for the context in RFC5424), Http
+   (url, http:// or https:// with the same ssl. keys; method = POST, the default, or PUT;
+   headers.NAME = value; contentType; batchSize and batchMillis to send the events in groups;
+   connectTimeoutMillis, writeTimeoutMillis, readTimeoutMillis, reconnectionDelayMillis). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -54,7 +57,7 @@ interface
 
 uses
   SysUtils, StrUtils, Generics.Collections, IO.Files, logkit.event, logkit.layout, logkit.json, logkit.appender,
-  logkit.async, logkit.mail, logkit.socket, logkit.syslog, logkit.logger;
+  logkit.async, logkit.mail, logkit.socket, logkit.syslog, logkit.http, logkit.logger;
 
 type
   ELogConfig = class(Exception)
@@ -390,6 +393,19 @@ begin
     raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'layout.type'), 'unknown layout type: ' + Kind);
 end;
 
+{ The keys of TLS, the same for every appender that connects: the PEM file of who signed the
+  certificate of the other side, '' for the certificates of the system. Verifying cannot be
+  turned off. }
+function TakeTrustStore(Entries: TEntries; const Prefix: string): string;
+begin
+  if (Entries.Find(Prefix + 'ssl.verifyHostName') >= 0) and not NeedBoolean(Entries, Prefix + 'ssl.verifyHostName') then
+    raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'ssl.verifyHostName'),
+      'the certificate is always verified: for one of your own, ssl.trustStore.location = the PEM file of who signed it');
+  Result := Trim(Entries.Take(Prefix + 'ssl.trustStore.location'));
+  if (Result <> '') and (GetFileKind(Result) <> fkFile) then
+    raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'ssl.trustStore.location'), 'no such file: ' + Result);
+end;
+
 function BuildAppender(Entries: TEntries; const Id: string; Opened: TList<TLogAppender>): TLogAppender;
 var
   Prefix, Kind, Name, Target, FileName: string;
@@ -399,9 +415,11 @@ var
   Mail: TMailAppender;
   Remote: TSocketAppender;
   Syslog: TSyslogLayout;
-  Protocol, Format, Trusted: string;
+  Protocol, Format, Trusted, Address: string;
   Secure: Boolean;
-  Facility: Int;
+  Facility, Index: Int;
+  Web: THttpAppender;
+  Headers: TList<String>;
   Bytes: Int64;
 begin
   Prefix := 'appender.' + Id + '.';
@@ -530,12 +548,7 @@ begin
       raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'port'), 'a port is a number from 1 to 65535');
     if Secure then
     begin
-      if (Entries.Find(Prefix + 'ssl.verifyHostName') >= 0) and not NeedBoolean(Entries, Prefix + 'ssl.verifyHostName') then
-        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'ssl.verifyHostName'),
-          'the certificate is always verified: for one of your own, ssl.trustStore.location = the PEM file of who signed it');
-      Trusted := Trim(Entries.Take(Prefix + 'ssl.trustStore.location'));
-      if (Trusted <> '') and (GetFileKind(Trusted) <> fkFile) then
-        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'ssl.trustStore.location'), 'no such file: ' + Trusted);
+      Trusted := TakeTrustStore(Entries, Prefix);
       Remote.UseTls(Trusted, Trim(Entries.Take(Prefix + 'ssl.hostName')));
     end;
     if Entries.Find(Prefix + 'connectTimeoutMillis') >= 0 then
@@ -570,6 +583,52 @@ begin
         Syslog.EnterpriseNumber := NeedNumber(Entries, Prefix + 'enterpriseNumber', 0);
     end;
     Result := Remote;
+  end
+  else if Kind = 'Http' then
+  begin
+    Address := Trim(Entries.Take(Prefix + 'url'));
+    if Address = '' then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the Http appender ' + Id + ' has no url');
+    if not LogHttpParseUrl(Address, Secure, Target, Facility, FileName) then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'url'),
+        'not an address of HTTP (http://host:port/path or https://…, no name and password in it): ' + Address);
+    Web := THttpAppender.Create(Name, Address, Layout);
+    if Secure then
+    begin
+      Trusted := TakeTrustStore(Entries, Prefix);
+      Web.UseTls(Trusted, Trim(Entries.Take(Prefix + 'ssl.hostName')));
+    end;
+    if Entries.Find(Prefix + 'method') >= 0 then
+    begin
+      Web.Method := UpperCase(Trim(Entries.Take(Prefix + 'method')));
+      if (Web.Method <> 'POST') and (Web.Method <> 'PUT') then
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'method'), 'the method is POST or PUT');
+    end;
+    if Entries.Find(Prefix + 'contentType') >= 0 then
+    begin
+      Web.ContentType := Trim(Entries.Take(Prefix + 'contentType'));
+      for Index := 0 to Length(Web.ContentType) - 1 do
+        if (Web.ContentType[Index] < 32) or (Web.ContentType[Index] = 127) then
+          raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'contentType'), 'not a content type');
+    end;
+    Headers := Entries.Children(Prefix + 'headers.');
+    for Index := 0 to Headers.Count - 1 do
+      if not Web.Header(Headers[Index], Entries.Take(Prefix + 'headers.' + Headers[Index])) then
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'headers.' + Headers[Index]),
+          'not a header that can be added (the appender writes Host, Content-Type, Content-Length itself): ' + Headers[Index]);
+    if Entries.Find(Prefix + 'batchSize') >= 0 then
+      Web.BatchSize := NeedNumber(Entries, Prefix + 'batchSize', 1);
+    if Entries.Find(Prefix + 'batchMillis') >= 0 then
+      Web.BatchMillis := NeedNumber(Entries, Prefix + 'batchMillis', 1);
+    if Entries.Find(Prefix + 'connectTimeoutMillis') >= 0 then
+      Web.ConnectTimeoutMs := NeedNumber(Entries, Prefix + 'connectTimeoutMillis', 1);
+    if Entries.Find(Prefix + 'writeTimeoutMillis') >= 0 then
+      Web.WriteTimeoutMs := NeedNumber(Entries, Prefix + 'writeTimeoutMillis', 1);
+    if Entries.Find(Prefix + 'readTimeoutMillis') >= 0 then
+      Web.ReadTimeoutMs := NeedNumber(Entries, Prefix + 'readTimeoutMillis', 1);
+    if Entries.Find(Prefix + 'reconnectionDelayMillis') >= 0 then
+      Web.ReconnectDelayMs := NeedNumber(Entries, Prefix + 'reconnectionDelayMillis', 0);
+    Result := Web;
   end
   else if Kind = 'Memory' then
   begin

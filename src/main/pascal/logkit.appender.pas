@@ -44,6 +44,10 @@ type
       again. Nothing to do for the others. }
     procedure Reopen;
     procedure Close;
+    { For an appender that keeps something to do later (events waiting to leave together):
+      called now and then, once a second is enough, by the thread of the TAsyncAppender it is
+      behind, or by the program. Nothing to do for the others. }
+    procedure Idle(Moment: TInstant); virtual;
     property Name: string read FName;
     property Layout: TLogLayout read FLayout;
     { How many events were written, and how many could not be. }
@@ -282,6 +286,10 @@ begin
 end;
 
 procedure TLogAppender.DoReopen;
+begin
+end;
+
+procedure TLogAppender.Idle(Moment: TInstant);
 begin
 end;
 

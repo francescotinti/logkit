@@ -10,7 +10,8 @@ uses
   logkit.gzip.tests,
   logkit.socket.tests,
   logkit.syslog.tests,
-  logkit.tls.tests;
+  logkit.tls.tests,
+  logkit.http.tests;
 
 begin
   Halt(RunAll());

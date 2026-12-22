@@ -34,6 +34,8 @@ type
     constructor Create(ALock: TLogLock);
     destructor Destroy; override;
     procedure Wait;
+    { As Wait, for Milliseconds at most. False when the time passed and nobody had woken it. }
+    function TimedWait(Milliseconds: Int): Boolean;
     procedure Signal;
     procedure Broadcast;
   end;
@@ -47,6 +49,8 @@ function pthread_mutex_unlock(Mutex: Pointer): Int32; external name 'pthread_mut
 function pthread_cond_init(Condition, Attributes: Pointer): Int32; external name 'pthread_cond_init';
 function pthread_cond_destroy(Condition: Pointer): Int32; external name 'pthread_cond_destroy';
 function pthread_cond_wait(Condition, Mutex: Pointer): Int32; external name 'pthread_cond_wait';
+function pthread_cond_timedwait(Condition, Mutex, Deadline: Pointer): Int32; external name 'pthread_cond_timedwait';
+function clock_gettime(Clock: Int32; Moment: Pointer): Int32; external name 'clock_gettime';
 function pthread_cond_signal(Condition: Pointer): Int32; external name 'pthread_cond_signal';
 function pthread_cond_broadcast(Condition: Pointer): Int32; external name 'pthread_cond_broadcast';
 
@@ -93,6 +97,25 @@ end;
 procedure TLogCondition.Wait;
 begin
   pthread_cond_wait(@FCondition[0], FLock.Handle());
+end;
+
+function TLogCondition.TimedWait(Milliseconds: Int): Boolean;
+var
+  { a struct timespec: seconds and nanoseconds, of the clock of the wall (0), the one a
+    condition waits on when nothing else is said }
+  Deadline: array[0..1] of Int64;
+begin
+  if Milliseconds < 1 then
+    Milliseconds := 1;
+  clock_gettime(0, @Deadline[0]);
+  Deadline[0] := Deadline[0] + Milliseconds div 1000;
+  Deadline[1] := Deadline[1] + Int64(Milliseconds mod 1000) * 1000000;
+  if Deadline[1] >= 1000000000 then
+  begin
+    Deadline[0] := Deadline[0] + 1;
+    Deadline[1] := Deadline[1] - 1000000000;
+  end;
+  Result := pthread_cond_timedwait(@FCondition[0], FLock.Handle(), @Deadline[0]) = 0;
 end;
 
 procedure TLogCondition.Signal;

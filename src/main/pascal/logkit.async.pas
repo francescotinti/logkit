@@ -27,10 +27,12 @@ unit logkit.async;
 interface
 
 uses
-  SysUtils, Classes, Generics.Collections, logkit.lock, logkit.event, logkit.layout, logkit.appender, logkit.logger;
+  SysUtils, Classes, Generics.Collections, DateUtils, logkit.lock, logkit.event, logkit.layout, logkit.appender, logkit.logger;
 
 const
   LogAsyncDefaultCapacity = 1024;
+  { with nothing in the queue the thread wakes this often, for the appenders behind (Idle) }
+  LogAsyncIdleMillis = 1000;
 
 type
   TAsyncAppender = class;
@@ -239,35 +241,56 @@ procedure TAsyncAppender.Work;
 var
   Batch: TList<TLogEvent>;
   Index, Position: Int;
+  Moment: TInstant;
 begin
   while True do
   begin
+    Batch := nil;
     FQueueLock.Lock();
     try
       FBusy := False;
       FRoom.Broadcast();
-      while (FPending.Count = 0) and not FStopping do
-        FSomething.Wait();
+      { woken by an event, by the end, or by the time: a wake-up for nothing does no harm }
+      if (FPending.Count = 0) and not FStopping then
+        FSomething.TimedWait(LogAsyncIdleMillis);
       if (FPending.Count = 0) and FStopping then
         Exit;
-      Batch := FPending;
-      FPending := TList<TLogEvent>.Create();
-      FBusy := True;
-      FRoom.Broadcast();
+      if FPending.Count > 0 then
+      begin
+        Batch := FPending;
+        FPending := TList<TLogEvent>.Create();
+        FBusy := True;
+        FRoom.Broadcast();
+      end;
     finally
       FQueueLock.Unlock();
     end;
-    for Index := 0 to Batch.Count - 1 do
+    if Batch = nil then
     begin
+      { nothing has come for a while: the appenders behind do what they had left for later.
+        Nothing is created here: this happens once a second for as long as the program lives }
+      Moment := InstantNow();
       for Position := 0 to FTargets.Count - 1 do
         try
-          FTargets[Position].Append(Batch[Index]);
+          FTargets[Position].Idle(Moment);
         except
           on E: Exception do
-            FFailures := FFailures + 1;
+            { an appender that fails here has counted it itself }
+            Index := 0;
         end;
-      FWritten := FWritten + 1;
-    end;
+    end
+    else
+      for Index := 0 to Batch.Count - 1 do
+      begin
+        for Position := 0 to FTargets.Count - 1 do
+          try
+            FTargets[Position].Append(Batch[Index]);
+          except
+            on E: Exception do
+              FFailures := FFailures + 1;
+          end;
+        FWritten := FWritten + 1;
+      end;
   end;
 end;
 
