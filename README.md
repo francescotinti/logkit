@@ -75,6 +75,7 @@ reopens the files after another program has rotated them (`logrotate`), `CloseAl
 | `TMemoryAppender` | the last `MaxLines` lines in memory: for tests, or a page that shows the latest |
 | `TMailAppender` (unit `logkit.mail`) | a mail for an error, with the lines before it; repeated errors counted in one summary (below) |
 | `TSocketAppender` (unit `logkit.socket`) | each event to another machine, over TCP or UDP; with `TSyslogLayout`, to a syslog server (below) |
+| `TDatabaseAppender` (unit `logkit.database`) | each event a row of a table, written by an object of your program (below) |
 | `TAsyncAppender` (unit `logkit.async`) | a queue and a thread of its own in front of other appenders: the program does not wait for the disk (below) |
 
 Every appender has a `Threshold`: events under it are not written by that appender (errors only
@@ -321,6 +322,48 @@ sends to rsyslog, syslog-ng or the collector of a cloud. It is log4j's `SyslogAp
 
 Read back by a real rsyslog 8 (UDP and TCP, both formats, UTF-8 text, structured data).
 
+## To a table
+
+`TDatabaseAppender` makes a row of each event. The library knows no database: who writes the rows is
+an object of your program, a `TLogRowWriter`, as for the mail.
+
+```pascal
+type
+  TMyWriter = class(TLogRowWriter)
+  public
+    function WriteRows(const Connection, Table: string; Columns: TList<TLogColumn>; Rows: TList<TLogRow>;
+      out Problem: string): Boolean; override;
+  end;
+
+Rows := TDatabaseAppender.Create('rows', 'app_logs', TMyWriter.Create());
+Rows.AddTimestamp('logged_at');
+Rows.AddColumn('level', '%p');
+Rows.AddColumn('logger', '%c');
+Rows.AddColumn('request', '%X{request}').EmptyIsNull := True;
+Rows.AddColumn('message', '%m');
+Rows.BufferSize := 50;
+Queue := TAsyncAppender.Create('queue');
+Queue.AddTarget(Rows);
+```
+
+- A column takes its value from a pattern, or is the moment of the event (`AddTimestamp`: milliseconds
+  since 1970-01-01 UTC, as a decimal text, for the writer to turn into what the table wants). Every
+  value reaches the writer as a text, with a mark for `NULL`; the writer passes them as parameters of
+  its statement. There is no `literal` as in log4j: a text of the configuration never goes into a
+  statement as it is.
+- The names of the table and of the columns do go into the statement, so they are checked when the
+  appender is made: letters, digits and underscores (`LogIsSqlName`), one dot allowed in the table
+  for a schema.
+- **The appender does not create the table**: it belongs to your schema.
+- `BufferSize` rows are written together, in one call (one transaction, if the writer makes one), or
+  fewer when the oldest has waited `BufferMillis`. `Close` writes what waits; a program that is killed
+  loses it.
+- Rows the writer could not write are counted in `Failures` and lost (`LastError` says why). After a
+  failure nothing is tried for `ReconnectIntervalMs` (5 seconds), and the rows that come meanwhile fail
+  at once: a database that is down does not make every event wait for it.
+- Put it behind a `TAsyncAppender`: a row costs the time of the database. And never write to the log
+  from inside the writer.
+
 ## The pattern
 
 | | |
@@ -402,6 +445,7 @@ Unit `logkit.config`, in the style of log4j2's `.properties`:
 | `Socket` | `host`, `port`; `protocol` = `TCP` (default) or `UDP`; `connectTimeoutMillis` (2000), `writeTimeoutMillis` (2000), `reconnectionDelayMillis` (5000; 0 tries at every event). `protocol` = `SSL` (or `TLS`) for TLS over TCP, with `ssl.trustStore.location` (a PEM file, not a Java key store) and `ssl.hostName`; `ssl.verifyHostName = false` is refused |
 | `Syslog` | a `Socket` with the layout of syslog: `host`, `port`, `protocol` and the timeouts as above; `format` = `RFC5424` (default; log4j's is `BSD`, which has no place for the context) or `BSD`; `facility` (`LOCAL0`); `appName`; `hostName` (the machine's); `newLine` (`true` over TCP, `false` over UDP); `includeLogger` (`true`); for RFC 5424 `includeMDC` (`true`), `mdcId` (`mdc`), `enterpriseNumber` (32473). No `layout.…` keys |
 | `Http` | `url` (`http://` or `https://`, with the `ssl.` keys of `Socket`); `method` = `POST` (the default) or `PUT`; `headers.NAME = value` (a value can come from the environment: `${env:LOG_TOKEN}`); `contentType`; `batchSize` (1), `batchMillis` (1000); `connectTimeoutMillis`, `writeTimeoutMillis`, `readTimeoutMillis`, `reconnectionDelayMillis` |
+| `Database` | `tableName`; `connection` (which database: a text for the program's writer); `columnMapping.X.name` with `columnMapping.X.pattern`, or with `columnMapping.X.isEventTimestamp = true`; `columnMapping.X.nullIfEmpty`; `bufferSize` (1), `bufferMillis` (1000), `reconnectIntervalMillis` (5000). No layout, no `literal`. The program says who writes with `LogDatabaseUse`: without it the file is refused |
 | `Async` | `appenderRef.X.ref` = the appenders it stands in front of (not another `Async`); `bufferSize` (1024); `blocking` = `true` (default) or `false`; `filter.threshold.level`. No layout: the appenders behind have theirs |
 | every appender | `name` (otherwise its identifier in the file), `layout.type` = `PatternLayout` (default, with `layout.pattern`) or `JsonLayout` (with `layout.fixed.KEY = value`), `filter.threshold.level` |
 
@@ -443,7 +487,7 @@ second) runs as fast as with its previous hand-written log.
 
 [PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
 
-    ./build.sh            # builds and runs the tests: expected "OK (73 tests)"
+    ./build.sh            # builds and runs the tests: expected "OK (79 tests)"
     ./build.sh install    # into the local PasBuild repository
 
 `PASBUILD` and `BLAISE` say where the two programs are.

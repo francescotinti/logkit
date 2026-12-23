@@ -11,7 +11,8 @@ uses
   logkit.socket.tests,
   logkit.syslog.tests,
   logkit.tls.tests,
-  logkit.http.tests;
+  logkit.http.tests,
+  logkit.database.tests;
 
 begin
   Halt(RunAll());

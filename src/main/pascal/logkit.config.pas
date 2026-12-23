@@ -40,7 +40,11 @@
    newLine; includeLogger; includeMDC, mdcId, enterpriseNumber for the context in RFC5424), Http
    (url, http:// or https:// with the same ssl. keys; method = POST, the default, or PUT;
    headers.NAME = value; contentType; batchSize and batchMillis to send the events in groups;
-   connectTimeoutMillis, writeTimeoutMillis, readTimeoutMillis, reconnectionDelayMillis). Layout types: PatternLayout (the
+   connectTimeoutMillis, writeTimeoutMillis, readTimeoutMillis, reconnectionDelayMillis),
+   Database (rows of a table, written the way the program says with LogDatabaseUse: tableName;
+   connection, which database, for the program to read; columnMapping.X.name with
+   columnMapping.X.pattern or columnMapping.X.isEventTimestamp = true, and nullIfEmpty;
+   bufferSize, bufferMillis, reconnectIntervalMillis; no layout, and no literal). Layout types: PatternLayout (the
    default; pattern) and JsonLayout (layout.fixed.KEY = value adds a member to every line). An
    appender is referred to by its name, which is its identifier in the file unless "name" says
    otherwise. "rootLogger = info, console, main" is the short form.
@@ -57,7 +61,7 @@ interface
 
 uses
   SysUtils, StrUtils, Generics.Collections, IO.Files, logkit.event, logkit.layout, logkit.json, logkit.appender,
-  logkit.async, logkit.mail, logkit.socket, logkit.syslog, logkit.http, logkit.logger;
+  logkit.async, logkit.mail, logkit.socket, logkit.syslog, logkit.http, logkit.database, logkit.logger;
 
 type
   ELogConfig = class(Exception)
@@ -420,6 +424,8 @@ var
   Facility, Index: Int;
   Web: THttpAppender;
   Headers: TList<String>;
+  Rows: TDatabaseAppender;
+  Column: TLogColumn;
   Bytes: Int64;
 begin
   Prefix := 'appender.' + Id + '.';
@@ -629,6 +635,62 @@ begin
     if Entries.Find(Prefix + 'reconnectionDelayMillis') >= 0 then
       Web.ReconnectDelayMs := NeedNumber(Entries, Prefix + 'reconnectionDelayMillis', 0);
     Result := Web;
+  end
+  else if Kind = 'Database' then
+  begin
+    if LogDatabaseWriter() = nil then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'),
+        'this program does not say how rows are written: no Database appender');
+    if Entries.Children(Prefix + 'layout.').Count > 0 then
+      raise ELogConfig.CreateAt(Entries.LineOfPrefix(Prefix + 'layout.'),
+        'a Database appender has columns (columnMapping.X.name, .pattern), not a layout');
+    Address := Trim(Entries.Take(Prefix + 'tableName'));
+    if Address = '' then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'), 'the Database appender ' + Id + ' has no tableName');
+    try
+      Rows := TDatabaseAppender.Create(Name, Address, LogDatabaseWriter());
+    except
+      on E: Exception do
+        raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'tableName'), E.Message);
+    end;
+    Rows.Connection := Trim(Entries.Take(Prefix + 'connection'));
+    Headers := Entries.Children(Prefix + 'columnMapping.');
+    if Headers.Count = 0 then
+      raise ELogConfig.CreateAt(Entries.LineOf(Prefix + 'type'),
+        'the Database appender ' + Id + ' has no columns (columnMapping.X.name, .pattern)');
+    for Index := 0 to Headers.Count - 1 do
+    begin
+      Target := Prefix + 'columnMapping.' + Headers[Index] + '.';
+      if Entries.Find(Target + 'literal') >= 0 then
+        raise ELogConfig.CreateAt(Entries.LineOf(Target + 'literal'),
+          'no literal: a text of this file never goes into a statement as it is; a constant is a pattern');
+      if Entries.Find(Target + 'name') < 0 then
+        raise ELogConfig.CreateAt(Entries.LineOfPrefix(Target), 'the column ' + Headers[Index] + ' has no name');
+      Secure := (Entries.Find(Target + 'isEventTimestamp') >= 0) and NeedBoolean(Entries, Target + 'isEventTimestamp');
+      if Secure = (Entries.Find(Target + 'pattern') >= 0) then
+        raise ELogConfig.CreateAt(Entries.LineOf(Target + 'name'),
+          'a column has a pattern, or isEventTimestamp = true: one of the two');
+      try
+        if Secure then
+          Column := Rows.AddTimestamp(Trim(Entries.Take(Target + 'name')))
+        else
+          Column := Rows.AddColumn(Trim(Entries.Take(Target + 'name')), Entries.Take(Target + 'pattern'));
+      except
+        on E: ELogPattern do
+          raise ELogConfig.CreateAt(Entries.LineOf(Target + 'pattern'), E.Message);
+        on E: Exception do
+          raise ELogConfig.CreateAt(Entries.LineOf(Target + 'name'), E.Message);
+      end;
+      if Entries.Find(Target + 'nullIfEmpty') >= 0 then
+        Column.EmptyIsNull := NeedBoolean(Entries, Target + 'nullIfEmpty');
+    end;
+    if Entries.Find(Prefix + 'bufferSize') >= 0 then
+      Rows.BufferSize := NeedNumber(Entries, Prefix + 'bufferSize', 1);
+    if Entries.Find(Prefix + 'bufferMillis') >= 0 then
+      Rows.BufferMillis := NeedNumber(Entries, Prefix + 'bufferMillis', 1);
+    if Entries.Find(Prefix + 'reconnectIntervalMillis') >= 0 then
+      Rows.ReconnectIntervalMs := NeedNumber(Entries, Prefix + 'reconnectIntervalMillis', 0);
+    Result := Rows;
   end
   else if Kind = 'Memory' then
   begin
