@@ -351,8 +351,13 @@ begin
   Appender.Daily := True;
   Appender.MaxBytes := 0;
   Appender.LocalTime := False;
+  { the file there before the first day takes its name from the clock, not from the events: the
+    files must not be of the same millisecond, or the one to keep would be chosen by name }
   for Round := 1 to 4 do
+  begin
+    Sleep(3);
     Appender.Append(NewEvent('d' + IntToStr(Round), Round * Day));
+  end;
   AssertEquals('d3|', Content('shared/app.log.2026-12-25'));
   AssertFalse(Exists('shared/app.log.2026-12-24'));
   AssertEquals('mine', Content('shared/app.1.log.txt'));

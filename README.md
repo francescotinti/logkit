@@ -485,7 +485,10 @@ second) runs as fast as with its previous hand-written log.
 
 ## Building
 
-[PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.17.0-SNAPSHOT or later.
+[PasBuild](https://github.com/graemeg/PasBuild) and Blaise v0.18.0-SNAPSHOT (its main branch at commit
+`742b5a5`, 2026-12-30, or later): the network appenders call two routines of Blaise's runtime that
+were renamed after v0.17.0 (`_WouldBlock`, `_Interrupted`), so an older compiler builds the library
+but the program does not start ("undefined symbol").
 
     ./build.sh            # builds and runs the tests: expected "OK (79 tests)"
     ./build.sh install    # into the local PasBuild repository
